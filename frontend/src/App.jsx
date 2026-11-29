@@ -1,0 +1,1001 @@
+import React, { useState, useEffect, useRef } from 'react';
+import {
+  Mic, MicOff, Volume2, ArrowLeft, RefreshCw, Undo2, CheckCircle2,
+  AlertTriangle, Package, Store, TrendingUp, Bell, FileText, ChevronRight
+} from 'lucide-react';
+import { apiRequest } from './services/api';
+
+export default function App() {
+  // Auth state
+  const [token, setToken] = useState(localStorage.getItem('voicestock_token') || '');
+  const [user, setUser] = useState(JSON.parse(localStorage.getItem('voicestock_user') || 'null'));
+  const [activeTab, setActiveTab] = useState('voice'); // voice | stock | supplier | alerts | attention | dashboard
+
+  // Language selection modal (First use)
+  const [showLangModal, setShowLangModal] = useState(false);
+
+  // Voice Pipeline State
+  const [spokenText, setSpokenText] = useState('');
+  const [isListening, setIsListening] = useState(false);
+  const [speechSupported, setSpeechSupported] = useState(false);
+  const [translation, setTranslation] = useState(null); // { voice_input_id, english_text, detected_language, ... }
+  const [matchedCard, setMatchedCard] = useState(null); // { tier, summary_prompt, lines, ... }
+  const [lastUndoData, setLastUndoData] = useState(null);
+  const [undoTimer, setUndoTimer] = useState(0);
+  const [toastMessage, setToastMessage] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  // Demo Sentences
+  const [demoSentences, setDemoSentences] = useState([]);
+
+  // Data states
+  const [stockList, setStockList] = useState([]);
+  const [stockFilter, setStockFilter] = useState('all'); // all | loose | packed | low
+  const [suppliers, setSuppliers] = useState([]);
+  const [selectedSupplierId, setSelectedSupplierId] = useState(null);
+  const [supplierSheet, setSupplierSheet] = useState(null);
+  const [priceAlerts, setPriceAlerts] = useState([]);
+  const [needsAttention, setNeedsAttention] = useState([]);
+  const [dashboardStats, setDashboardStats] = useState(null);
+
+  // Web Speech recognition ref & Auto-send timer
+  const recognitionRef = useRef(null);
+  const typingTimerRef = useRef(null);
+
+  // Init
+  useEffect(() => {
+    if (token) {
+      loadUserData();
+      loadDemoSentences();
+    }
+  }, [token]);
+
+  // Speech Recognition setup (Web Speech API fallback for ta-IN, hi-IN, en-IN)
+  useEffect(() => {
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (SpeechRecognition) {
+      const recognition = new SpeechRecognition();
+      recognition.continuous = true;
+      recognition.interimResults = true;
+      recognition.lang = user?.preferred_language === 'ta' ? 'ta-IN' : (user?.preferred_language === 'hi' ? 'hi-IN' : 'en-IN');
+
+      recognition.onresult = (event) => {
+        let transcript = '';
+        for (let i = event.resultIndex; i < event.results.length; i++) {
+          transcript += event.results[i][0].transcript;
+        }
+        setSpokenText(transcript);
+        resetAutoTrigger(transcript);
+      };
+
+      recognition.onerror = () => setIsListening(false);
+      recognition.onend = () => setIsListening(false);
+      recognitionRef.current = recognition;
+      setSpeechSupported(true);
+    }
+  }, [user]);
+
+  // Undo 60s countdown
+  useEffect(() => {
+    let interval = null;
+    if (undoTimer > 0) {
+      interval = setInterval(() => {
+        setUndoTimer(prev => prev - 1);
+      }, 1000);
+    } else {
+      setLastUndoData(null);
+    }
+    return () => clearInterval(interval);
+  }, [undoTimer]);
+
+  const showToast = (msg, speakLang = 'en') => {
+    setToastMessage(msg);
+    if ('speechSynthesis' in window) {
+      const utter = new SpeechSynthesisUtterance(msg);
+      utter.lang = speakLang === 'ta' ? 'ta-IN' : (speakLang === 'hi' ? 'hi-IN' : 'en-IN');
+      window.speechSynthesis.speak(utter);
+    }
+    setTimeout(() => setToastMessage(''), 4000);
+  };
+
+  const loadUserData = async () => {
+    try {
+      const me = await apiRequest('/auth/me');
+      setUser(me);
+      localStorage.setItem('voicestock_user', JSON.stringify(me));
+      if (!me.preferred_language) {
+        setShowLangModal(true);
+      }
+    } catch (err) {
+      handleLogout();
+    }
+  };
+
+  const loadDemoSentences = async () => {
+    try {
+      const res = await apiRequest('/demo-sentences');
+      setDemoSentences(res.sentences || []);
+    } catch (e) {}
+  };
+
+  const handleLogin = async (email, password) => {
+    setLoading(true);
+    try {
+      const res = await apiRequest('/auth/login', {
+        method: 'POST',
+        body: JSON.stringify({ email, password }),
+      });
+      localStorage.setItem('voicestock_token', res.access_token);
+      localStorage.setItem('voicestock_user', JSON.stringify(res.user));
+      setToken(res.access_token);
+      setUser(res.user);
+      if (!res.user.preferred_language) {
+        setShowLangModal(true);
+      }
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem('voicestock_token');
+    localStorage.removeItem('voicestock_user');
+    setToken('');
+    setUser(null);
+  };
+
+  const handleSetLanguage = async (lang) => {
+    try {
+      const updated = await apiRequest('/auth/language', {
+        method: 'PATCH',
+        body: JSON.stringify({ preferred_language: lang }),
+      });
+      setUser(updated);
+      localStorage.setItem('voicestock_user', JSON.stringify(updated));
+      setShowLangModal(false);
+      showToast(lang === 'ta' ? 'மொழி சேமிக்கப்பட்டது' : (lang === 'hi' ? 'भाषा चुनी गई' : 'Language saved'));
+    } catch (err) {
+      alert(err.message);
+    }
+  };
+
+  // Step 1: Voice / Typing Auto Trigger (1.5s delay)
+  const resetAutoTrigger = (text) => {
+    if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+    if (text && text.trim().length > 3) {
+      typingTimerRef.current = setTimeout(() => {
+        handleTranslateAndParse(text);
+      }, 1500);
+    }
+  };
+
+  const toggleMic = () => {
+    if (!speechSupported) {
+      alert('Microphone speech recognition is not supported in this browser. Please type or use Demo buttons.');
+      return;
+    }
+    if (isListening) {
+      recognitionRef.current?.stop();
+      setIsListening(false);
+    } else {
+      try {
+        recognitionRef.current?.start();
+        setIsListening(true);
+      } catch (e) {}
+    }
+  };
+
+  // Step 2 & 3: Translate -> Parse -> Match
+  const handleTranslateAndParse = async (rawInput) => {
+    if (!rawInput || !rawInput.trim()) return;
+    setLoading(true);
+    try {
+      // Step 2: POST /voice/translate
+      const trans = await apiRequest('/voice/translate', {
+        method: 'POST',
+        body: JSON.stringify({
+          original_text: rawInput,
+          preferred_language: user?.preferred_language,
+        }),
+      });
+      setTranslation(trans);
+
+      // Step 3: POST /voice/parse
+      const parseRes = await apiRequest('/voice/parse', {
+        method: 'POST',
+        body: JSON.stringify({
+          voice_input_id: trans.voice_input_id,
+          english_text: trans.english_text,
+          original_text: rawInput,
+        }),
+      });
+
+      if (parseRes.intent === 'SUPPLIER_QUERY') {
+        setSelectedSupplierId(parseRes.matched_supplier_id);
+        setSupplierSheet(parseRes.supplier_query_result);
+        setActiveTab('supplier');
+        showToast(parseRes.summary_prompt, user?.preferred_language);
+      } else {
+        setMatchedCard(parseRes);
+        showToast(parseRes.summary_prompt, user?.preferred_language);
+      }
+    } catch (err) {
+      showToast('Please say again');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Step 6: Save / Confirm (Idempotent single transaction)
+  const handleConfirmCard = async (tapCount = 1) => {
+    if (!matchedCard || !translation) return;
+    setLoading(true);
+    const idempotencyKey = `voice_${translation.voice_input_id}_${Date.now()}`;
+    try {
+      const confirmPayload = {
+        voice_input_id: translation.voice_input_id,
+        intent: matchedCard.intent,
+        vendor_name: matchedCard.vendor_name,
+        bill_total_inr: matchedCard.bill_total_inr,
+        idempotency_key: idempotencyKey,
+        taps_count: tapCount,
+        lines: matchedCard.lines.map(l => ({
+          intent: l.intent,
+          raw_text: l.raw_text,
+          item_name: l.item_name,
+          size_or_variant: l.size_or_variant,
+          quantity: l.quantity,
+          unit: l.unit,
+          unit_cost_inr: l.unit_cost_inr,
+          line_total_inr: l.line_total_inr,
+          matched_product_id: l.matched_product_id,
+          confidence: l.confidence,
+          check_bill: l.check_bill,
+          save_as_alias: l.save_as_alias,
+          create_temp_item: l.confidence === 'red',
+        })),
+      };
+
+      const res = await apiRequest('/voice/confirm', {
+        method: 'POST',
+        body: JSON.stringify(confirmPayload),
+      });
+
+      setLastUndoData({
+        voice_input_id: translation.voice_input_id,
+        summary: res.message,
+      });
+      setUndoTimer(60);
+
+      showToast(res.message, user?.preferred_language);
+      setMatchedCard(null);
+      setTranslation(null);
+      setSpokenText('');
+      if (res.created_alerts_count > 0 && user?.role === 'owner') {
+        loadPriceAlerts();
+      }
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleUndo = async () => {
+    if (!lastUndoData) return;
+    setLoading(true);
+    try {
+      await apiRequest(`/voice/undo/${lastUndoData.voice_input_id}`, { method: 'POST' });
+      showToast('Undone. Stock restored.');
+      setLastUndoData(null);
+      setUndoTimer(0);
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Loaders for Tabs
+  const loadStock = async () => {
+    try {
+      const data = await apiRequest(`/inventory/stock?view_type=${stockFilter}`);
+      setStockList(data);
+    } catch (e) {}
+  };
+
+  const loadSuppliers = async () => {
+    try {
+      const data = await apiRequest('/inventory/suppliers');
+      setSuppliers(data);
+    } catch (e) {}
+  };
+
+  const loadSupplierSheet = async (id) => {
+    try {
+      const data = await apiRequest(`/inventory/suppliers/${id}/sheet`);
+      setSupplierSheet(data);
+    } catch (e) {}
+  };
+
+  const loadPriceAlerts = async () => {
+    if (user?.role !== 'owner') return;
+    try {
+      const data = await apiRequest('/inventory/price-alerts');
+      setPriceAlerts(data);
+    } catch (e) {}
+  };
+
+  const handlePriceAlertAction = async (alertId, approve) => {
+    try {
+      await apiRequest(`/inventory/price-alerts/${alertId}/action`, {
+        method: 'POST',
+        body: JSON.stringify({ approve }),
+      });
+      showToast(approve ? 'New price applied' : 'Kept current price');
+      loadPriceAlerts();
+    } catch (e) {}
+  };
+
+  const loadNeedsAttention = async () => {
+    try {
+      const data = await apiRequest('/inventory/needs-attention');
+      setNeedsAttention(data);
+    } catch (e) {}
+  };
+
+  const loadDashboardStats = async () => {
+    if (user?.role !== 'owner') return;
+    try {
+      const data = await apiRequest('/inventory/dashboard-stats');
+      setDashboardStats(data);
+    } catch (e) {}
+  };
+
+  // OCR Upload handler
+  const handleOcrUpload = async (event) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    setLoading(true);
+    const formData = new FormData();
+    formData.append('file', file);
+    try {
+      const ocrRes = await apiRequest('/ocr/scan', {
+        method: 'POST',
+        body: formData,
+        isFormData: true,
+      });
+      setSpokenText(ocrRes.ocr_text);
+      handleTranslateAndParse(ocrRes.ocr_text);
+      setActiveTab('voice');
+    } catch (e) {
+      alert(e.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Effect on Tab change
+  useEffect(() => {
+    if (!token) return;
+    if (activeTab === 'stock') loadStock();
+    if (activeTab === 'supplier') {
+      loadSuppliers();
+      if (selectedSupplierId) loadSupplierSheet(selectedSupplierId);
+    }
+    if (activeTab === 'alerts') loadPriceAlerts();
+    if (activeTab === 'attention') loadNeedsAttention();
+    if (activeTab === 'dashboard') loadDashboardStats();
+  }, [activeTab, stockFilter, selectedSupplierId]);
+
+  // LOGIN SCREEN
+  if (!token) {
+    return (
+      <div className="min-h-screen bg-slate-900 flex items-center justify-center p-4">
+        <div className="w-full max-w-md bg-white rounded-3xl p-8 shadow-2xl space-y-6">
+          <div className="text-center">
+            <h1 className="text-3xl font-extrabold text-orange-600 tracking-tight">VoiceStock</h1>
+            <p className="text-slate-600 text-sm mt-1">Kirana Inventory on Voice (1 Confirmation Rule)</p>
+          </div>
+
+          <div className="space-y-4">
+            <button
+              onClick={() => handleLogin('owner@voicestock.in', 'owner123')}
+              className="w-full tap-btn bg-orange-600 text-white hover:bg-orange-700 shadow-lg shadow-orange-600/30"
+            >
+              Sign in as Ramesh (Owner)
+            </button>
+            <button
+              onClick={() => handleLogin('staff@voicestock.in', 'staff123')}
+              className="w-full tap-btn bg-slate-100 text-slate-800 hover:bg-slate-200 border border-slate-300"
+            >
+              Sign in as Karthik (Staff)
+            </button>
+          </div>
+
+          <div className="text-center text-xs text-slate-600">
+            India Runs on Voice &bull; Scaler x Wispr Flow &bull; DEMO_MODE Active
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-slate-100 flex flex-col font-sans pb-24 md:pb-6">
+      {/* Toast Notification Banner (Spoken Speech Audio) */}
+      {toastMessage && (
+        <div className="fixed top-4 left-1/2 -translate-x-1/2 z-50 bg-slate-900 text-white px-6 py-3 rounded-2xl shadow-xl flex items-center gap-3 border border-orange-500 animate-bounce">
+          <Volume2 className="w-5 h-5 text-orange-400" />
+          <span className="font-semibold text-lg">{toastMessage}</span>
+        </div>
+      )}
+
+      {/* Language Modal (First Use Preference) */}
+      {showLangModal && (
+        <div className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4">
+          <div className="bg-white rounded-3xl max-w-md w-full p-6 text-center space-y-4 shadow-2xl">
+            <h2 className="text-2xl font-bold text-slate-900">Choose preferred language</h2>
+            <p className="text-sm text-slate-600">We remember this once for simple voice confirmations.</p>
+            <div className="grid grid-cols-2 gap-3 pt-2">
+              <button onClick={() => handleSetLanguage('ta')} className="tap-btn bg-orange-50 hover:bg-orange-100 border border-orange-300 text-orange-950">தமிழ் (Tamil)</button>
+              <button onClick={() => handleSetLanguage('hi')} className="tap-btn bg-orange-50 hover:bg-orange-100 border border-orange-300 text-orange-950">हिंदी (Hindi)</button>
+              <button onClick={() => handleSetLanguage('tanglish')} className="tap-btn bg-slate-50 hover:bg-slate-100 border text-slate-900">Tanglish</button>
+              <button onClick={() => handleSetLanguage('hinglish')} className="tap-btn bg-slate-50 hover:bg-slate-100 border text-slate-900">Hinglish</button>
+            </div>
+            <button onClick={() => handleSetLanguage('en')} className="w-full tap-btn bg-slate-800 text-white mt-2">English</button>
+          </div>
+        </div>
+      )}
+
+      {/* Top Navbar */}
+      <header className="bg-white border-b px-4 py-3 flex items-center justify-between sticky top-0 z-40">
+        <div className="flex items-center gap-2">
+          <span className="text-2xl font-black text-orange-600">VoiceStock</span>
+          <span className="text-xs bg-orange-100 text-orange-800 font-bold px-2 py-0.5 rounded-full uppercase">
+            {user?.role}
+          </span>
+        </div>
+        <div className="flex items-center gap-3">
+          <span className="text-sm font-medium text-slate-600 hidden sm:inline">{user?.name}</span>
+          <button onClick={handleLogout} className="text-xs font-semibold text-slate-600 hover:text-red-600 px-2 py-1">
+            Logout
+          </button>
+        </div>
+      </header>
+
+      {/* Main Responsive Body */}
+      <main className="flex-1 max-w-4xl w-full mx-auto p-4 space-y-4">
+
+        {/* 60s Undo Floating Banner */}
+        {lastUndoData && (
+          <div className="bg-emerald-950 text-white p-4 rounded-2xl flex items-center justify-between shadow-lg">
+            <div>
+              <p className="font-bold text-base">{lastUndoData.summary}</p>
+              <p className="text-xs text-emerald-300">Undo available for {undoTimer}s</p>
+            </div>
+            <button
+              onClick={handleUndo}
+              className="tap-btn bg-emerald-600 hover:bg-emerald-500 text-white min-h-[44px] py-1 px-4 text-sm"
+            >
+              <Undo2 className="w-4 h-4" /> Undo
+            </button>
+          </div>
+        )}
+
+        {/* --- TAB 1: VOICE HOME (Default) --- */}
+        {activeTab === 'voice' && (
+          <div className="space-y-4">
+            {/* Step 1 Capture: Large auto-focused text area */}
+            <div className="bg-white rounded-3xl p-5 shadow-sm border border-slate-200 space-y-3">
+              <div className="flex items-center justify-between">
+                <label className="text-sm font-bold text-slate-700 flex items-center gap-2">
+                  <Volume2 className="w-4 h-4 text-orange-600" />
+                  Speak or type (Wispr Flow / Speech)
+                </label>
+                <button
+                  onClick={toggleMic}
+                  className={`tap-btn min-h-[48px] px-4 py-2 ${
+                    isListening ? 'bg-red-600 text-white animate-pulse' : 'bg-orange-600 text-white'
+                  }`}
+                >
+                  {isListening ? <MicOff className="w-5 h-5" /> : <Mic className="w-5 h-5" />}
+                  <span>{isListening ? 'Listening...' : 'Mic'}</span>
+                </button>
+              </div>
+
+              {/* Show original in grey above if translated */}
+              {translation && (
+                <div className="text-xs text-slate-600 bg-slate-50 p-2.5 rounded-xl border border-dashed border-slate-300">
+                  <span className="font-bold text-slate-700 uppercase">{translation.detected_language}: </span>
+                  {spokenText}
+                </div>
+              )}
+
+              <textarea
+                rows={3}
+                value={translation ? translation.english_text : spokenText}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  if (translation) {
+                    setTranslation({ ...translation, english_text: val });
+                  } else {
+                    setSpokenText(val);
+                    resetAutoTrigger(val);
+                  }
+                }}
+                placeholder="e.g. 2 கிலோ துவரம் பருப்பு வித்தாச்சு OR Murugan Traders 50 kg rice at 52..."
+                className="w-full p-4 rounded-2xl bg-slate-50 border border-slate-300 text-slate-900 text-lg font-medium focus:ring-2 focus:ring-orange-500 focus:outline-none resize-none"
+              />
+
+              <div className="flex items-center justify-between pt-1">
+                <span className="text-xs text-slate-600">Auto-triggers in 1.5s on speech/typing pause</span>
+                <button
+                  disabled={loading}
+                  onClick={() => handleTranslateAndParse(spokenText)}
+                  className="tap-btn bg-slate-900 text-white hover:bg-slate-800 text-sm min-h-[44px] px-5"
+                >
+                  {loading ? 'Processing...' : 'Send'}
+                </button>
+              </div>
+            </div>
+
+            {/* 5 Demo Sentence Buttons */}
+            <div className="bg-white rounded-3xl p-4 shadow-sm border border-slate-200 space-y-2">
+              <span className="text-xs font-bold uppercase tracking-wider text-slate-600">
+                1-Day Hackathon Demo Buttons
+              </span>
+              <div className="flex flex-wrap gap-2">
+                {demoSentences.map((demo) => (
+                  <button
+                    key={demo.id}
+                    onClick={() => {
+                      setSpokenText(demo.text);
+                      handleTranslateAndParse(demo.text);
+                    }}
+                    className="text-xs font-semibold bg-orange-50 text-orange-950 border border-orange-200 px-3.5 py-2 rounded-xl hover:bg-orange-100 transition-colors"
+                  >
+                    {demo.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* --- CONFIRMATION CARDS (Tier A, B, C) --- */}
+            {matchedCard && (
+              <div className="bg-white rounded-3xl p-6 shadow-xl border-2 border-orange-500 space-y-4">
+
+                {/* TIER A: Loose Stock (Sold / Add) -> Under 8 words + Big OK button */}
+                {matchedCard.tier === 'A' && (
+                  <div className="space-y-4 text-center">
+                    <span className="text-xs font-bold bg-emerald-100 text-emerald-900 px-3 py-1 rounded-full uppercase">
+                      Confirm Stock Change
+                    </span>
+
+                    {/* Line 1 Large */}
+                    <h2 className="text-3xl font-extrabold text-slate-900">
+                      {matchedCard.summary_prompt}
+                    </h2>
+
+                    {/* Line 2 Small Stock Projection */}
+                    {matchedCard.lines[0] && (
+                      <p className="text-slate-600 font-semibold text-lg">
+                        Stock: {matchedCard.lines[0].current_stock_display} {matchedCard.lines[0].unit} &rarr;{' '}
+                        <span className="text-orange-600 font-bold">{matchedCard.lines[0].projected_stock_display} {matchedCard.lines[0].unit}</span>
+                      </p>
+                    )}
+
+                    {/* Original in grey */}
+                    <p className="text-sm text-slate-600 italic">
+                      "{matchedCard.lines[0]?.raw_text}"
+                    </p>
+
+                    {/* Big OK button + Cancel link */}
+                    <div className="space-y-2 pt-2">
+                      <button
+                        onClick={() => handleConfirmCard(1)}
+                        className="w-full tap-btn bg-emerald-600 hover:bg-emerald-700 text-white text-2xl font-black shadow-lg shadow-emerald-600/30"
+                      >
+                        OK / சரி / हाँ
+                      </button>
+                      <button
+                        onClick={() => setMatchedCard(null)}
+                        className="text-sm font-semibold text-slate-600 hover:text-slate-800"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* TIER B: Wholesale Bills (All Green) -> 1 Big SAVE Button */}
+                {matchedCard.tier === 'B' && (
+                  <div className="space-y-4">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold bg-blue-100 text-blue-900 px-3 py-1 rounded-full uppercase">
+                        Wholesale Stock In
+                      </span>
+                      <span className="text-xs text-slate-600">Supplier: <strong className="text-slate-900">{matchedCard.vendor_name || 'Murugan Traders'}</strong></span>
+                    </div>
+
+                    <div className="divide-y divide-slate-100">
+                      {matchedCard.lines.map((l, idx) => (
+                        <div key={idx} className="py-2.5 flex items-center justify-between">
+                          <div>
+                            <span className="font-bold text-slate-800 text-base">{l.item_name}</span>
+                            <span className="text-xs text-slate-600 block">
+                              {l.quantity} {l.unit} @ Rs {l.unit_cost_inr}
+                            </span>
+                          </div>
+                          <div className="text-right">
+                            <span className="font-bold text-slate-900 text-base">Rs {l.line_total_inr}</span>
+                            {l.check_bill && (
+                              <span className="text-[10px] bg-amber-100 text-amber-800 font-bold px-1.5 py-0.5 rounded ml-2">
+                                Check Bill
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="border-t pt-3 flex items-center justify-between text-lg font-bold">
+                      <span>Total Bill Amount:</span>
+                      <span className="text-2xl font-black text-slate-900">Rs {matchedCard.bill_total_inr}</span>
+                    </div>
+
+                    <button
+                      onClick={() => handleConfirmCard(1)}
+                      className="w-full tap-btn bg-orange-600 hover:bg-orange-700 text-white text-2xl font-black shadow-lg shadow-orange-600/30"
+                    >
+                      SAVE / சேமி / सेव
+                    </button>
+                  </div>
+                )}
+
+                {/* TIER C: Yellow Unclear Line -> Ask only once */}
+                {matchedCard.tier === 'C' && (
+                  <div className="space-y-4 text-center">
+                    <span className="text-xs font-bold bg-amber-100 text-amber-900 px-3 py-1 rounded-full uppercase">
+                      Unclear Product Name
+                    </span>
+
+                    <h2 className="text-2xl font-extrabold text-slate-900">
+                      {matchedCard.lines[0]?.item_name}?
+                    </h2>
+                    <p className="text-xs text-slate-600">
+                      Confirm once, VoiceStock will remember as an alias forever.
+                    </p>
+
+                    <div className="grid grid-cols-2 gap-3 pt-2">
+                      <button
+                        onClick={() => {
+                          const updated = { ...matchedCard };
+                          updated.lines[0].confidence = 'green';
+                          updated.lines[0].save_as_alias = true;
+                          setMatchedCard({ ...updated, tier: 'B' });
+                        }}
+                        className="tap-btn bg-emerald-600 hover:bg-emerald-700 text-white text-xl font-bold"
+                      >
+                        YES
+                      </button>
+                      <button
+                        onClick={() => {
+                          const updated = { ...matchedCard };
+                          updated.tier = 'B';
+                          updated.lines[0].create_temp_item = true;
+                          setMatchedCard(updated);
+                        }}
+                        className="tap-btn bg-slate-200 hover:bg-slate-300 text-slate-800 text-lg font-bold"
+                      >
+                        OTHER (New)
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+              </div>
+            )}
+
+            {/* Quick Feature 5 Trigger: Invoice Scan Upload */}
+            <div className="bg-white rounded-3xl p-4 shadow-sm border border-slate-200 flex items-center justify-between">
+              <div>
+                <h4 className="font-bold text-sm text-slate-800">Scan Printed Wholesale Invoice</h4>
+                <p className="text-xs text-slate-600">OpenCV Preprocessing + Tesseract OCR</p>
+              </div>
+              <label className="tap-btn bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs px-3 py-2 cursor-pointer border">
+                Upload Bill
+                <input type="file" accept="image/*" onChange={handleOcrUpload} className="hidden" />
+              </label>
+            </div>
+          </div>
+        )}
+
+        {/* --- TAB 2: STOCK (Loose vs Packed) --- */}
+        {activeTab === 'stock' && (
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h2 className="text-xl font-extrabold text-slate-900">Store Inventory</h2>
+              <div className="flex gap-1 bg-white p-1 rounded-2xl border text-xs font-semibold">
+                {['all', 'loose', 'packed', 'low'].map((f) => (
+                  <button
+                    key={f}
+                    onClick={() => setStockFilter(f)}
+                    className={`px-3 py-1.5 rounded-xl uppercase ${stockFilter === f ? 'bg-orange-600 text-white' : 'text-slate-600'}`}
+                  >
+                    {f}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              {stockList.map((p) => (
+                <div key={p.id} className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between">
+                  <div>
+                    <div className="flex items-start justify-between">
+                      <span className="font-bold text-base text-slate-900">{p.name}</span>
+                      <span className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${p.is_loose ? 'bg-purple-100 text-purple-800' : 'bg-blue-100 text-blue-800'}`}>
+                        {p.is_loose ? 'LOOSE' : 'PACKED'}
+                      </span>
+                    </div>
+                    <span className="text-xs text-slate-600">{p.category} &bull; {p.size_or_variant}</span>
+                  </div>
+
+                  <div className="mt-3 pt-2 border-t flex items-center justify-between">
+                    <div>
+                      <span className="text-xs text-slate-600 block">Current Stock</span>
+                      <span className={`text-lg font-black ${p.is_low ? 'text-red-600' : 'text-slate-900'}`}>
+                        {p.current_stock_display} {p.display_unit}
+                      </span>
+                    </div>
+                    <div className="text-right">
+                      <span className="text-xs text-slate-600 block">Sell Price</span>
+                      <span className="text-sm font-bold text-slate-800">Rs {p.selling_price}</span>
+                    </div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* --- TAB 3: SUPPLIER SHEET & ORDER DRAFT --- */}
+        {activeTab === 'supplier' && (
+          <div className="space-y-4">
+            <h2 className="text-xl font-extrabold text-slate-900">Supplier Sheet & Reorders</h2>
+            <div className="flex gap-2 overflow-x-auto pb-1">
+              {suppliers.map(s => (
+                <button
+                  key={s.id}
+                  onClick={() => { setSelectedSupplierId(s.id); loadSupplierSheet(s.id); }}
+                  className={`px-4 py-2 rounded-2xl text-sm font-bold whitespace-nowrap border ${
+                    selectedSupplierId === s.id ? 'bg-orange-600 text-white' : 'bg-white text-slate-800'
+                  }`}
+                >
+                  {s.name}
+                </button>
+              ))}
+            </div>
+
+            {supplierSheet && (
+              <div className="bg-white rounded-3xl p-5 border shadow-sm space-y-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-bold text-lg text-slate-900">{supplierSheet.supplier_name}</h3>
+                  <span className="text-xs text-slate-600">{supplierSheet.phone}</span>
+                </div>
+
+                <div className="divide-y divide-slate-100">
+                  {supplierSheet.items.map((it, idx) => (
+                    <div key={idx} className="py-2.5 flex items-center justify-between">
+                      <div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-bold text-sm text-slate-800">{it.name}</span>
+                          {it.is_low && <span className="text-[10px] bg-red-100 text-red-800 font-bold px-1.5 py-0.5 rounded">Low Stock</span>}
+                          {it.cost_changed && <span className="text-[10px] bg-amber-100 text-amber-800 font-bold px-1.5 py-0.5 rounded">Cost Changed</span>}
+                        </div>
+                        <span className="text-xs text-slate-600">Stock: {it.current_stock} {it.unit} &bull; Last Cost: Rs {it.last_cost}</span>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-xs text-slate-600 block">Suggested Reorder</span>
+                        <span className="text-base font-black text-orange-600">{it.suggested_reorder} {it.unit}</span>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                <button
+                  onClick={async () => {
+                    const toOrder = supplierSheet.items.filter(i => i.suggested_reorder > 0).map(i => ({
+                      product_id: i.product_id,
+                      name: i.name,
+                      quantity: i.suggested_reorder,
+                      unit: i.unit,
+                    }));
+                    if (!toOrder.length) return alert('No low stock items needed right now');
+                    const draft = await apiRequest('/inventory/draft-orders', {
+                      method: 'POST',
+                      body: JSON.stringify({
+                        supplier_id: supplierSheet.supplier_id,
+                        items: toOrder,
+                      }),
+                    });
+                    alert(`Draft Order Created!\n\n${draft.share_text}`);
+                  }}
+                  className="w-full tap-btn bg-slate-900 hover:bg-slate-800 text-white text-base font-bold"
+                >
+                  Create & Export Draft Order
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* --- TAB 4: PROFIT PROTECTOR ALERTS (Owner Only) --- */}
+        {activeTab === 'alerts' && (
+          <div className="space-y-3">
+            <h2 className="text-xl font-extrabold text-slate-900">Profit Protector Alerts</h2>
+            {priceAlerts.length === 0 ? (
+              <div className="bg-white rounded-3xl p-8 text-center text-slate-600 border">
+                No wholesale cost increases pending approval. Margins protected!
+              </div>
+            ) : (
+              priceAlerts.map(alert => (
+                <div key={alert.id} className="bg-white rounded-3xl p-5 border-2 border-orange-400 shadow-md space-y-3">
+                  <span className="text-xs font-bold bg-orange-100 text-orange-900 px-3 py-1 rounded-full uppercase">
+                    Wholesale Cost Increased
+                  </span>
+                  <h3 className="text-2xl font-black text-slate-900">{alert.prompt}</h3>
+                  <div className="flex gap-4 text-sm text-slate-600">
+                    <span>Old Cost: Rs {alert.old_cost} &rarr; <strong>New: Rs {alert.new_cost}</strong></span>
+                    <span>Old Price: Rs {alert.old_selling_price}</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3 pt-2">
+                    <button
+                      onClick={() => handlePriceAlertAction(alert.id, true)}
+                      className="tap-btn bg-emerald-600 text-white font-bold text-lg"
+                    >
+                      YES / சரி
+                    </button>
+                    <button
+                      onClick={() => handlePriceAlertAction(alert.id, false)}
+                      className="tap-btn bg-slate-200 text-slate-800 font-bold text-lg"
+                    >
+                      NO / வேண்டாம்
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {/* --- TAB 5: NEEDS ATTENTION LIST --- */}
+        {activeTab === 'attention' && (
+          <div className="space-y-3">
+            <h2 className="text-xl font-extrabold text-slate-900">Needs Attention</h2>
+            {needsAttention.length === 0 ? (
+              <div className="bg-white rounded-3xl p-8 text-center text-slate-600 border">
+                All entries confirmed. No items need attention!
+              </div>
+            ) : (
+              needsAttention.map((item, idx) => (
+                <div key={idx} className="bg-white rounded-2xl p-4 border flex items-center justify-between">
+                  <div>
+                    <span className="text-[10px] font-bold bg-slate-100 text-slate-800 px-2 py-0.5 rounded-full uppercase mr-2">
+                      {item.badge}
+                    </span>
+                    <h4 className="font-bold text-sm text-slate-900 mt-1">{item.title}</h4>
+                    <p className="text-xs text-slate-600">{item.details}</p>
+                  </div>
+                  <button
+                    onClick={() => {
+                      if (item.type === 'PRICE_ALERTS') setActiveTab('alerts');
+                      else setActiveTab('voice');
+                    }}
+                    className="tap-btn bg-slate-100 hover:bg-slate-200 text-slate-900 text-xs min-h-[40px] px-3 font-bold"
+                  >
+                    {item.action_label}
+                  </button>
+                </div>
+              ))
+            )}
+          </div>
+        )}
+
+        {/* --- TAB 6: OWNER DASHBOARD --- */}
+        {activeTab === 'dashboard' && user?.role === 'owner' && (
+          <div className="space-y-4">
+            <h2 className="text-xl font-extrabold text-slate-900">Owner Dashboard</h2>
+            {dashboardStats && (
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                <div className="bg-white p-5 rounded-3xl border shadow-sm">
+                  <span className="text-xs font-semibold text-slate-600 block">Avg Taps Per Entry</span>
+                  <span className="text-3xl font-black text-orange-600">{dashboardStats.avg_taps_per_entry}</span>
+                  <span className="text-[11px] text-slate-600 block mt-1">Target: ~1 tap confirmation</span>
+                </div>
+                <div className="bg-white p-5 rounded-3xl border shadow-sm">
+                  <span className="text-xs font-semibold text-slate-600 block">Total Voice Entries</span>
+                  <span className="text-3xl font-black text-slate-900">{dashboardStats.total_voice_entries}</span>
+                </div>
+                <div className="bg-white p-5 rounded-3xl border shadow-sm">
+                  <span className="text-xs font-semibold text-slate-600 block">Low Stock Items</span>
+                  <span className="text-3xl font-black text-red-600">{dashboardStats.low_stock_count}</span>
+                </div>
+                <div className="bg-white p-5 rounded-3xl border shadow-sm">
+                  <span className="text-xs font-semibold text-slate-600 block">Price Increase Alerts</span>
+                  <span className="text-3xl font-black text-amber-600">{dashboardStats.price_alerts_count}</span>
+                </div>
+                <div className="bg-white p-5 rounded-3xl border shadow-sm">
+                  <span className="text-xs font-semibold text-slate-600 block">Unnamed Temp Items</span>
+                  <span className="text-3xl font-black text-blue-600">{dashboardStats.unnamed_items_count}</span>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+      </main>
+
+      {/* Bottom Large Touch Navigation Bar (Responsive Phone & Laptop) */}
+      <nav className="fixed bottom-0 left-0 right-0 bg-white border-t py-2 px-3 z-40 flex items-center justify-around shadow-lg">
+        <button
+          onClick={() => setActiveTab('voice')}
+          className={`flex flex-col items-center gap-1 min-w-[56px] py-1 ${activeTab === 'voice' ? 'text-orange-600 font-bold' : 'text-slate-600'}`}
+        >
+          <Mic className="w-6 h-6" />
+          <span className="text-xs">Voice</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('stock')}
+          className={`flex flex-col items-center gap-1 min-w-[56px] py-1 ${activeTab === 'stock' ? 'text-orange-600 font-bold' : 'text-slate-600'}`}
+        >
+          <Package className="w-6 h-6" />
+          <span className="text-xs">Stock</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('supplier')}
+          className={`flex flex-col items-center gap-1 min-w-[56px] py-1 ${activeTab === 'supplier' ? 'text-orange-600 font-bold' : 'text-slate-600'}`}
+        >
+          <Store className="w-6 h-6" />
+          <span className="text-xs">Suppliers</span>
+        </button>
+
+        {user?.role === 'owner' && (
+          <button
+            onClick={() => setActiveTab('alerts')}
+            className={`flex flex-col items-center gap-1 min-w-[56px] py-1 relative ${activeTab === 'alerts' ? 'text-orange-600 font-bold' : 'text-slate-600'}`}
+          >
+            <Bell className="w-6 h-6" />
+            <span className="text-xs">Alerts</span>
+            {priceAlerts.length > 0 && (
+              <span className="absolute top-0 right-3 w-2.5 h-2.5 bg-orange-600 rounded-full animate-ping" />
+            )}
+          </button>
+        )}
+
+        <button
+          onClick={() => setActiveTab('attention')}
+          className={`flex flex-col items-center gap-1 min-w-[56px] py-1 ${activeTab === 'attention' ? 'text-orange-600 font-bold' : 'text-slate-600'}`}
+        >
+          <AlertTriangle className="w-6 h-6" />
+          <span className="text-xs">Attention</span>
+        </button>
+
+        {user?.role === 'owner' && (
+          <button
+            onClick={() => setActiveTab('dashboard')}
+            className={`flex flex-col items-center gap-1 min-w-[56px] py-1 ${activeTab === 'dashboard' ? 'text-orange-600 font-bold' : 'text-slate-600'}`}
+          >
+            <TrendingUp className="w-6 h-6" />
+            <span className="text-xs">Dashboard</span>
+          </button>
+        )}
+      </nav>
+    </div>
+  );
+}

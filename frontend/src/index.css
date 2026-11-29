@@ -1,0 +1,13 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  button, a, input, select, textarea {
+    -webkit-tap-highlight-color: transparent;
+  }
+}
+
+.tap-btn {
+  @apply min-h-[56px] px-5 py-3 rounded-2xl font-bold text-lg active:scale-[0.98] transition-transform flex items-center justify-center gap-2;
+}
