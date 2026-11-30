@@ -32,6 +32,7 @@ from app.voice_translator import mock_or_rule_translate
 
 
 def setup_module():
+    Base.metadata.drop_all(bind=engine)
     Base.metadata.create_all(bind=engine)
     db = SessionLocal()
     seed_database(db)

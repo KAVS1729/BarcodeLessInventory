@@ -4,15 +4,17 @@ from typing import List
 
 class Settings(BaseSettings):
     APP_NAME: str = "VoiceStock"
-    DEMO_MODE: bool = True
+    DEMO_MODE: bool = False
     DATABASE_URL: str = "sqlite:///./voicestock.db"
     JWT_SECRET: str = "voicestock-dev-secret-change-in-prod"
     JWT_ALGORITHM: str = "HS256"
     JWT_EXPIRE_MINUTES: int = 1440
 
-    LLM_PROVIDER: str = "demo"
+    LLM_PROVIDER: str = "groq"
     LLM_API_KEY: str = ""
-    LLM_MODEL: str = "gpt-4o-mini"
+    LLM_MODEL: str = "llama-3.1-8b-instant"
+    GROQ_API_KEY: str = ""
+    WISPR_FLOW_API_KEY: str = ""
 
     EMBEDDING_MODEL: str = "paraphrase-multilingual-MiniLM-L12-v2"
     USE_HEAVY_EMBEDDINGS: bool = False

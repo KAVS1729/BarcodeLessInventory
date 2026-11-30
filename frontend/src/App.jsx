@@ -25,9 +25,6 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState('');
   const [loading, setLoading] = useState(false);
 
-  // Demo Sentences
-  const [demoSentences, setDemoSentences] = useState([]);
-
   // Data states
   const [stockList, setStockList] = useState([]);
   const [stockFilter, setStockFilter] = useState('all'); // all | loose | packed | low
@@ -38,15 +35,17 @@ export default function App() {
   const [needsAttention, setNeedsAttention] = useState([]);
   const [dashboardStats, setDashboardStats] = useState(null);
 
-  // Web Speech recognition ref & Auto-send timer
+  // Web Speech recognition & MediaRecorder refs & Auto-send timer
   const recognitionRef = useRef(null);
+  const mediaRecorderRef = useRef(null);
+  const audioChunksRef = useRef([]);
   const typingTimerRef = useRef(null);
+  const inputRef = useRef(null);
 
   // Init
   useEffect(() => {
     if (token) {
       loadUserData();
-      loadDemoSentences();
     }
   }, [token]);
 
@@ -111,13 +110,6 @@ export default function App() {
     }
   };
 
-  const loadDemoSentences = async () => {
-    try {
-      const res = await apiRequest('/demo-sentences');
-      setDemoSentences(res.sentences || []);
-    } catch (e) {}
-  };
-
   const handleLogin = async (email, password) => {
     setLoading(true);
     try {
@@ -171,24 +163,75 @@ export default function App() {
     }
   };
 
-  const toggleMic = () => {
-    if (!speechSupported) {
-      alert('Microphone speech recognition is not supported in this browser. Please type or use Demo buttons.');
-      return;
-    }
+  const toggleMic = async () => {
     if (isListening) {
-      recognitionRef.current?.stop();
+      // Stop listening
+      try {
+        recognitionRef.current?.stop();
+      } catch (e) {}
+
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
       setIsListening(false);
     } else {
+      setSpokenText('');
+      audioChunksRef.current = [];
+
+      // 1. Capture real audio via MediaRecorder for Wispr Flow STT
+      try {
+        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          const mediaRecorder = new MediaRecorder(stream);
+          mediaRecorder.ondataavailable = (e) => {
+            if (e.data && e.data.size > 0) {
+              audioChunksRef.current.push(e.data);
+            }
+          };
+          mediaRecorder.onstop = async () => {
+            stream.getTracks().forEach((track) => track.stop());
+            if (audioChunksRef.current.length > 0) {
+              const audioBlob = new Blob(audioChunksRef.current, { type: 'audio/webm' });
+              await sendAudioToWisprStt(audioBlob);
+            }
+          };
+          mediaRecorder.start(250);
+          mediaRecorderRef.current = mediaRecorder;
+        }
+      } catch (err) {
+        console.warn('Microphone access note:', err);
+      }
+
+      // 2. Start Web Speech recognition for live interim transcription
       try {
         recognitionRef.current?.start();
-        setIsListening(true);
       } catch (e) {}
+
+      setIsListening(true);
+    }
+  };
+
+  const sendAudioToWisprStt = async (audioBlob) => {
+    try {
+      const formData = new FormData();
+      formData.append('file', audioBlob, 'recording.webm');
+      const res = await apiRequest('/voice/stt', {
+        method: 'POST',
+        body: formData,
+        isFormData: true,
+      });
+      if (res.transcript && res.transcript.trim()) {
+        setSpokenText(res.transcript);
+        handleTranslateAndParse(res.transcript);
+      }
+    } catch (e) {
+      console.warn('Wispr STT error, falling back to browser text:', e);
     }
   };
 
   // Step 2 & 3: Translate -> Parse -> Match
   const handleTranslateAndParse = async (rawInput) => {
+    if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
     if (!rawInput || !rawInput.trim()) return;
     setLoading(true);
     try {
@@ -230,6 +273,7 @@ export default function App() {
 
   // Step 6: Save / Confirm (Idempotent single transaction)
   const handleConfirmCard = async (tapCount = 1) => {
+    if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
     if (!matchedCard || !translation) return;
     setLoading(true);
     const idempotencyKey = `voice_${translation.voice_input_id}_${Date.now()}`;
@@ -273,8 +317,12 @@ export default function App() {
       setMatchedCard(null);
       setTranslation(null);
       setSpokenText('');
-      if (res.created_alerts_count > 0 && user?.role === 'owner') {
+
+      // Immediately refresh live stock and dashboard
+      loadStock();
+      if (user?.role === 'owner') {
         loadPriceAlerts();
+        loadDashboardStats();
       }
     } catch (err) {
       alert(err.message);
@@ -291,6 +339,11 @@ export default function App() {
       showToast('Undone. Stock restored.');
       setLastUndoData(null);
       setUndoTimer(0);
+      // Immediately refresh live stock
+      loadStock();
+      if (user?.role === 'owner') {
+        loadDashboardStats();
+      }
     } catch (err) {
       alert(err.message);
     } finally {
@@ -416,7 +469,7 @@ export default function App() {
           </div>
 
           <div className="text-center text-xs text-slate-600">
-            India Runs on Voice &bull; Scaler x Wispr Flow &bull; DEMO_MODE Active
+            India Runs on Voice &bull; AI Powered Live Dynamic Pipeline
           </div>
         </div>
       </div>
@@ -508,23 +561,35 @@ export default function App() {
 
               {/* Show original in grey above if translated */}
               {translation && (
-                <div className="text-xs text-slate-600 bg-slate-50 p-2.5 rounded-xl border border-dashed border-slate-300">
-                  <span className="font-bold text-slate-700 uppercase">{translation.detected_language}: </span>
-                  {spokenText}
+                <div className="text-xs text-slate-600 bg-slate-50 p-2.5 rounded-xl border border-dashed border-slate-300 flex items-center justify-between">
+                  <div>
+                    <span className="font-bold text-slate-700 uppercase">{translation.detected_language}: </span>
+                    <span className="font-medium text-slate-800">EN: {translation.english_text}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setTranslation(null);
+                      setMatchedCard(null);
+                      setSpokenText('');
+                    }}
+                    className="text-slate-400 hover:text-slate-600 font-bold ml-2 px-2 py-0.5 rounded text-[11px]"
+                  >
+                    Clear
+                  </button>
                 </div>
               )}
 
               <textarea
+                ref={inputRef}
                 rows={3}
-                value={translation ? translation.english_text : spokenText}
+                value={spokenText}
                 onChange={(e) => {
                   const val = e.target.value;
-                  if (translation) {
-                    setTranslation({ ...translation, english_text: val });
-                  } else {
-                    setSpokenText(val);
-                    resetAutoTrigger(val);
-                  }
+                  setSpokenText(val);
+                  setTranslation(null);
+                  setMatchedCard(null);
+                  resetAutoTrigger(val);
                 }}
                 placeholder="e.g. 2 கிலோ துவரம் பருப்பு வித்தாச்சு OR Murugan Traders 50 kg rice at 52..."
                 className="w-full p-4 rounded-2xl bg-slate-50 border border-slate-300 text-slate-900 text-lg font-medium focus:ring-2 focus:ring-orange-500 focus:outline-none resize-none"
@@ -534,32 +599,15 @@ export default function App() {
                 <span className="text-xs text-slate-600">Auto-triggers in 1.5s on speech/typing pause</span>
                 <button
                   disabled={loading}
-                  onClick={() => handleTranslateAndParse(spokenText)}
+                  onClick={() => {
+                    const text = (inputRef.current ? inputRef.current.value : spokenText) || spokenText;
+                    if (typingTimerRef.current) clearTimeout(typingTimerRef.current);
+                    handleTranslateAndParse(text);
+                  }}
                   className="tap-btn bg-slate-900 text-white hover:bg-slate-800 text-sm min-h-[44px] px-5"
                 >
                   {loading ? 'Processing...' : 'Send'}
                 </button>
-              </div>
-            </div>
-
-            {/* 5 Demo Sentence Buttons */}
-            <div className="bg-white rounded-3xl p-4 shadow-sm border border-slate-200 space-y-2">
-              <span className="text-xs font-bold uppercase tracking-wider text-slate-600">
-                1-Day Hackathon Demo Buttons
-              </span>
-              <div className="flex flex-wrap gap-2">
-                {demoSentences.map((demo) => (
-                  <button
-                    key={demo.id}
-                    onClick={() => {
-                      setSpokenText(demo.text);
-                      handleTranslateAndParse(demo.text);
-                    }}
-                    className="text-xs font-semibold bg-orange-50 text-orange-950 border border-orange-200 px-3.5 py-2 rounded-xl hover:bg-orange-100 transition-colors"
-                  >
-                    {demo.label}
-                  </button>
-                ))}
               </div>
             </div>
 
@@ -601,7 +649,11 @@ export default function App() {
                         OK / சரி / हाँ
                       </button>
                       <button
-                        onClick={() => setMatchedCard(null)}
+                        onClick={() => {
+                          setMatchedCard(null);
+                          setTranslation(null);
+                          setSpokenText('');
+                        }}
                         className="text-sm font-semibold text-slate-600 hover:text-slate-800"
                       >
                         Cancel
@@ -646,12 +698,25 @@ export default function App() {
                       <span className="text-2xl font-black text-slate-900">Rs {matchedCard.bill_total_inr}</span>
                     </div>
 
-                    <button
-                      onClick={() => handleConfirmCard(1)}
-                      className="w-full tap-btn bg-orange-600 hover:bg-orange-700 text-white text-2xl font-black shadow-lg shadow-orange-600/30"
-                    >
-                      SAVE / சேமி / सेव
-                    </button>
+                    <div className="space-y-2">
+                      <button
+                        onClick={() => handleConfirmCard(1)}
+                        className="w-full tap-btn bg-orange-600 hover:bg-orange-700 text-white text-2xl font-black shadow-lg shadow-orange-600/30"
+                      >
+                        SAVE / சேமி / सेव
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMatchedCard(null);
+                          setTranslation(null);
+                          setSpokenText('');
+                        }}
+                        className="w-full text-center text-sm font-semibold text-slate-500 hover:text-slate-800 py-1"
+                      >
+                        Cancel / ரத்து
+                      </button>
+                    </div>
                   </div>
                 )}
 

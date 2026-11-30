@@ -1,5 +1,73 @@
+import json
+import os
 import re
 from typing import Dict, List, Tuple
+import httpx
+from app.config import settings
+
+GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
+
+GROQ_KIRANA_SYSTEM_PROMPT = """You are an Indian Kirana Store Voice AI translator and parser.
+Your task is to take transcribed regional speech (Tamil, Hindi, Tanglish, Hinglish, or English) from store staff or shop owner and convert it dynamically into standardized English Kirana inventory text with detected language.
+
+Output format MUST be strictly a JSON object with:
+{
+  "detected_language": "ta" | "hi" | "tanglish" | "hinglish" | "en",
+  "english_text": "<Standard English Kirana format>",
+  "number_words_converted": [{"original": "...", "converted": "..."}],
+  "uncertain_terms": []
+}
+
+Standard sentence formats for english_text:
+- If sold: "Sold <qty> <unit> <Item Name>" (e.g. "Sold 2 kg Toor dal (துவரம் பருப்பு)")
+- If bill in: "Received from <Supplier>: <qty> <unit> <Item Name> at <unit_cost> per <unit>, total <total>" (e.g. "Received from Murugan Traders: 50 kg Ponni rice (பொன்னி அரிசி) at 52 per kg, total 2600")
+- If loose add: "Add <qty> <unit> <Item Name> to loose stock" (e.g. "Add 25 kg Ponni rice (பொன்னி அரிசி) to loose stock")
+- If supplier arrived: "<Supplier> arrived, what do we need?" (e.g. "Murugan Traders arrived, what do we need?")
+- If order draft: "Order <qty> <unit> <Item Name>" (e.g. "Order 50 kg rice and 20 kg sugar")
+
+Always translate vernacular number words into digits (e.g. rendu->2, do->2, पचास->50, bees->20).
+Return ONLY the JSON object without any other commentary.
+"""
+
+
+def call_groq_llm_translate(text: str, pref_lang: str = None) -> dict:
+    api_key = settings.GROQ_API_KEY or settings.LLM_API_KEY or os.getenv("GROQ_API_KEY")
+    if not api_key:
+        return None
+
+    model = settings.LLM_MODEL or "llama-3.1-8b-instant"
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": GROQ_KIRANA_SYSTEM_PROMPT},
+            {"role": "user", "content": f"Preferred language: {pref_lang or 'auto'}\nInput voice text: {text}"}
+        ],
+        "response_format": {"type": "json_object"},
+        "temperature": 0.1,
+        "max_tokens": 250,
+    }
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+    try:
+        with httpx.Client(timeout=8.0) as client:
+            resp = client.post(GROQ_API_URL, json=payload, headers=headers)
+            if resp.status_code == 200:
+                data = resp.json()
+                content = data["choices"][0]["message"]["content"]
+                parsed = json.loads(content)
+                if "english_text" in parsed and "detected_language" in parsed:
+                    return {
+                        "detected_language": parsed.get("detected_language", "en"),
+                        "english_text": parsed.get("english_text", text),
+                        "number_words_converted": parsed.get("number_words_converted", []),
+                        "uncertain_terms": parsed.get("uncertain_terms", []),
+                    }
+    except Exception:
+        pass
+    return None
+
 
 # Number words mapping across Tamil, Hindi, Tanglish, Hinglish, and English
 NUMBER_WORDS: Dict[str, str] = {
@@ -44,7 +112,7 @@ NUMBER_WORDS: Dict[str, str] = {
 
 # Unit normalizations
 UNIT_MAPPINGS: Dict[str, str] = {
-    "கிலோ": "kg", "kilo": "kg", "kgs": "kg", "किलो": "kg",
+    "கிலோ": "kg", "kilo": "kg", "kgs": "kg", "किलோ": "kg", "किलो": "kg",
     "கிராம்": "g", "gram": "g", "grams": "g", "gm": "g", "gms": "g", "ग्राम": "g",
     "லிட்டர்": "L", "litre": "L", "litres": "L", "ltr": "L", "लीटर": "L",
     "மில்லி": "ml", "milli": "ml", "मिली": "ml",
@@ -82,43 +150,15 @@ PRODUCT_TERMS = {
     "பால்": "Milk (பால்)",
 }
 
-# 5 Prepared Sentences Mock Translator lookup
-PREPARED_MOCK_TRANSLATIONS = {
-    # 1. Tamil Murugan Bill
-    "முருகன் டிரேடர்ஸ்ல இருந்து 50 கிலோ பொன்னி அரிசி, கிலோ 52 ரூபா, மொத்தம் 2600 வந்துச்சு": {
-        "detected_language": "ta",
-        "english_text": "Received from Murugan Traders: 50 kg Ponni rice (பொன்னி அரிசி) at 52 per kg, total 2600",
-        "number_words_converted": [{"original": "50", "converted": "50"}, {"original": "52", "converted": "52"}, {"original": "2600", "converted": "2600"}],
-        "uncertain_terms": [],
-    },
-    # 2. Tamil Loose Sold
-    "2 கிலோ துவரம் பருப்பு வித்தாச்சு": {
-        "detected_language": "ta",
-        "english_text": "Sold 2 kg Toor dal (துவரம் பருப்பு)",
-        "number_words_converted": [{"original": "2", "converted": "2"}],
-        "uncertain_terms": [],
-    },
-    # 3. Hindi Sugar Bill
-    "लक्ष्मी होलसेल से पचास किलो चीनी 42 रुपये किलो, कुल 2100 आया": {
-        "detected_language": "hi",
-        "english_text": "Received from Lakshmi Wholesale: 50 kg Crystal sugar (चीनी) at 42 per kg, total 2100",
-        "number_words_converted": [{"original": "पचास", "converted": "50"}, {"original": "42", "converted": "42"}, {"original": "2100", "converted": "2100"}],
-        "uncertain_terms": [],
-    },
-    # 4. Tanglish Supplier Query
-    "Murugan Traders arrived, what do we need?": {
-        "detected_language": "tanglish",
-        "english_text": "Murugan Traders arrived, what do we need?",
-        "number_words_converted": [],
-        "uncertain_terms": [],
-    },
-    # 5. Hinglish Loose Add
-    "Add 25 kg Ponni rice to loose stock": {
-        "detected_language": "hinglish",
-        "english_text": "Add 25 kg Ponni rice (பொன்னி அரிசி) to loose stock",
-        "number_words_converted": [{"original": "25", "converted": "25"}],
-        "uncertain_terms": [],
-    },
+SUPPLIER_ALIASES = {
+    "முருகன் டிரேடர்ஸ்": "Murugan Traders",
+    "முருகன்": "Murugan Traders",
+    "murugan traders": "Murugan Traders",
+    "murugan": "Murugan Traders",
+    "लक्ष्मी होलसेल": "Lakshmi Wholesale",
+    "लक्ष्मी": "Lakshmi Wholesale",
+    "lakshmi wholesale": "Lakshmi Wholesale",
+    "lakshmi": "Lakshmi Wholesale",
 }
 
 
@@ -137,12 +177,23 @@ def detect_language(text: str) -> str:
     return "en"
 
 
-def mock_or_rule_translate(text: str, pref_lang: str = None) -> dict:
+def dynamic_translate_kirana_speech(text: str, pref_lang: str = None) -> dict:
     cleaned = text.strip()
-    if cleaned in PREPARED_MOCK_TRANSLATIONS:
-        return dict(PREPARED_MOCK_TRANSLATIONS[cleaned])
+    if not cleaned:
+        return {
+            "detected_language": "en",
+            "english_text": "",
+            "number_words_converted": [],
+            "uncertain_terms": [],
+        }
 
-    # Rule-based fallback translation for Indian kirana expressions
+    # 1. Try Groq Cloud LLM for live dynamic inference
+    if settings.LLM_PROVIDER == "groq" or settings.GROQ_API_KEY:
+        groq_res = call_groq_llm_translate(cleaned, pref_lang)
+        if groq_res:
+            return groq_res
+
+    # 2. Dynamic rule-based parser on the actual input text
     lang = detect_language(cleaned)
     converted_numbers = []
     working_text = cleaned
@@ -155,28 +206,85 @@ def mock_or_rule_translate(text: str, pref_lang: str = None) -> dict:
     for unit_raw, unit_norm in UNIT_MAPPINGS.items():
         working_text = re.sub(r"\b" + re.escape(unit_raw) + r"\b", unit_norm, working_text, flags=re.IGNORECASE)
 
-    # Convert products with native brackets
     for term, norm in PRODUCT_TERMS.items():
         if term in working_text:
             working_text = working_text.replace(term, norm)
 
-    # Intent markers
-    uncertain_terms = []
+    # Dynamic Intent Extraction
     lower = working_text.lower()
-    is_sold = any(w in lower for w in ["வித்தாச்சு", "sold", "bika", "becha", "sale", "sale aachu"])
+    uncertain_terms = []
+
+    # A. Check Supplier Arrival Query
+    if any(w in lower for w in ["arrived", "what do we need", "enna venum", "kya chahiye"]):
+        vendor_match = re.search(r"^(.*?)\s+(?:arrived|vandhachu|aaya)", working_text, re.IGNORECASE)
+        vendor = vendor_match.group(1).strip() if vendor_match else "Murugan Traders"
+        vendor_norm = SUPPLIER_ALIASES.get(vendor.lower(), vendor)
+        return {
+            "detected_language": lang,
+            "english_text": f"{vendor_norm} arrived, what do we need?",
+            "number_words_converted": converted_numbers,
+            "uncertain_terms": [],
+        }
+
+    # B. Check Bill Received
+    is_bill = any(w in lower for w in ["வந்துச்சு", "வந்தாச்சு", "aaya", "bill", "received", "இருந்து", "से", "மொத்தம்", "कुल", "total"])
+    if is_bill and any(sep in working_text for sep in ["இருந்து", "से", "from", "at", "@", "மொத்தம்", "कुल"]):
+        vendor_match = re.search(r"^(.*?)(?:ல இருந்து|ல் இருந்து|\s+இருந்து|\s+से|\s+from)", working_text, re.IGNORECASE)
+        vendor = "Murugan Traders"
+        if vendor_match:
+            v_raw = vendor_match.group(1).strip()
+            vendor = SUPPLIER_ALIASES.get(v_raw, SUPPLIER_ALIASES.get(v_raw.lower(), v_raw))
+
+        # Extract quantity and unit
+        qty_match = re.search(r"(\d+(?:\.\d+)?)\s*(kg|g|l|ml|pcs)?\s+([^,]+?)(?:,|\s+at|\s+@|\s+கிலோ|\s+ரூபா|\s+रुपये|\s+per)", working_text, re.IGNORECASE)
+        rate_match = re.search(r"(?:கிலோ|kilo|kg|@|rs\.?|ரூபா|रुपये)?\s*(\d+(?:\.\d+)?)\s*(?:ரூபா|रुपये|rs|per)", working_text, re.IGNORECASE)
+        total_match = re.search(r"(?:மொத்தம்|कुल|total|வந்துச்சு|வந்தாச்சு|ஆயா|aaya)\s*(\d+)", working_text, re.IGNORECASE)
+
+        if qty_match and rate_match and total_match:
+            qty_val = qty_match.group(1)
+            unit_val = qty_match.group(2) or "kg"
+            prod_val = qty_match.group(3).strip()
+            rate_val = rate_match.group(1)
+            tot_val = total_match.group(1)
+            return {
+                "detected_language": lang,
+                "english_text": f"Received from {vendor}: {qty_val} {unit_val} {prod_val} at {rate_val} per {unit_val}, total {tot_val}",
+                "number_words_converted": converted_numbers,
+                "uncertain_terms": [],
+            }
+
+    # C. Check Sold (Strict check: never treat 'wholesale' or supplier names as retail sold)
+    is_sold = ("wholesale" not in lower) and not any(s in lower for s in ["murugan", "lakshmi", "annapoorna", "traders"]) and (
+        bool(re.search(r"\b(sold|bika|becha|vithachu|sale\s*aachu)\b|(?<!whole)\bsale\b", lower)) or "வித்தாச்சு" in lower
+    )
+    if is_sold:
+        clean_sold = re.sub(r"(?:வித்தாச்சு|sold|bika|becha|sale\s*aachu)", "", working_text, flags=re.IGNORECASE).strip()
+        return {
+            "detected_language": lang,
+            "english_text": f"Sold {clean_sold}".strip(),
+            "number_words_converted": converted_numbers,
+            "uncertain_terms": [],
+        }
+
+    # D. Check Add to loose
     is_add = any(w in lower for w in ["add", "சேர்", "சேர்த்தாச்சு", "daalo", "loose stock"])
-    is_bill = any(w in lower for w in ["வந்தாச்சு", "வந்துச்சு", "aaya", "bill", "received", "total", "ரூபா", "விலை"])
-    is_query = any(w in lower for w in ["arrived", "what do we need", "enna venum", "kya chahiye", "need"])
+    if is_add:
+        clean_add = re.sub(r"(?:add|சேர்|சேர்த்தாச்சு|daalo|to\s*loose\s*stock|loose\s*stock)", "", working_text, flags=re.IGNORECASE).strip()
+        return {
+            "detected_language": lang,
+            "english_text": f"Add {clean_add} to loose stock".strip(),
+            "number_words_converted": converted_numbers,
+            "uncertain_terms": [],
+        }
 
-    english_text = working_text
-    if is_sold and not working_text.lower().startswith("sold"):
-        english_text = f"Sold {working_text}"
-    elif is_add and not working_text.lower().startswith("add"):
-        english_text = f"Add {working_text} to loose stock"
-
+    # Default fallback
     return {
         "detected_language": lang,
-        "english_text": english_text,
+        "english_text": working_text,
         "number_words_converted": converted_numbers,
         "uncertain_terms": uncertain_terms,
     }
+
+
+# Backwards compatibility alias
+mock_or_rule_translate = dynamic_translate_kirana_speech

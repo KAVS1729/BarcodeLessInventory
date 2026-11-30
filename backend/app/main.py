@@ -104,4 +104,4 @@ def update_language(
 
 @app.get("/demo-sentences")
 def get_demo_sentences():
-    return {"demo_mode": settings.DEMO_MODE, "sentences": DEMO_SENTENCES}
+    return {"demo_mode": False, "sentences": []}

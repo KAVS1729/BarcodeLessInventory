@@ -1,8 +1,11 @@
+import os
 from decimal import Decimal
 from typing import List, Optional
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+import httpx
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
 from sqlalchemy.orm import Session
 
+from app.config import settings
 from app.database import get_db
 from app.models import (
     Alias,
@@ -71,6 +74,58 @@ def translate_voice(
         uncertain_terms=result["uncertain_terms"],
         status=voice_input.status,
     )
+
+
+@router.post("/stt")
+async def speech_to_text(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+):
+    audio_bytes = await file.read()
+    if not audio_bytes:
+        raise HTTPException(status_code=400, detail="Empty audio file received.")
+
+    # 1. Wispr Flow STT if configured
+    wispr_key = settings.WISPR_FLOW_API_KEY or os.getenv("WISPR_FLOW_API_KEY")
+    if wispr_key:
+        wispr_url = "https://api.wisprflow.ai/v1/audio/transcriptions"
+        headers = {"Authorization": f"Bearer {wispr_key}"}
+        files = {"file": (file.filename or "recording.webm", audio_bytes, file.content_type or "audio/webm")}
+        data = {"language": current_user.preferred_language or "auto"}
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(wispr_url, headers=headers, files=files, data=data)
+                if resp.status_code == 200:
+                    res_data = resp.json()
+                    transcript = res_data.get("text", "")
+                    if transcript:
+                        return {"transcript": transcript, "provider": "wispr_flow"}
+        except Exception:
+            pass
+
+    # 2. Groq Whisper (whisper-large-v3) if configured
+    groq_key = settings.GROQ_API_KEY or settings.LLM_API_KEY or os.getenv("GROQ_API_KEY")
+    if groq_key:
+        groq_url = "https://api.groq.com/openai/v1/audio/transcriptions"
+        headers = {"Authorization": f"Bearer {groq_key}"}
+        files = {"file": (file.filename or "recording.webm", audio_bytes, file.content_type or "audio/webm")}
+        data = {"model": "whisper-large-v3"}
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                resp = await client.post(groq_url, headers=headers, files=files, data=data)
+                if resp.status_code == 200:
+                    res_data = resp.json()
+                    transcript = res_data.get("text", "")
+                    if transcript:
+                        return {"transcript": transcript, "provider": "groq_whisper"}
+        except Exception:
+            pass
+
+    return {
+        "transcript": "",
+        "provider": "browser_fallback",
+        "message": "Neither WISPR_FLOW_API_KEY nor GROQ_API_KEY is configured; using client browser audio fallback.",
+    }
 
 
 @router.post("/parse", response_model=VoiceParseResponse)

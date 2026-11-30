@@ -1,8 +1,10 @@
+import base64
 import os
 import re
 from pathlib import Path
 from typing import List, Optional
 import cv2
+import httpx
 import numpy as np
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from PIL import Image
@@ -52,38 +54,64 @@ def preprocess_image_for_ocr(image_bytes: bytes) -> np.ndarray:
 
 
 def perform_ocr_extract(image_path: Path, image_bytes: bytes) -> str:
-    # Try pytesseract if tesseract is installed
+    # 1. Try pytesseract if local tesseract binary is installed
     try:
         import pytesseract
         processed = preprocess_image_for_ocr(image_bytes)
         pil_img = Image.fromarray(processed)
         text = pytesseract.image_to_string(pil_img, lang=settings.TESSERACT_LANG)
-        if text.strip():
+        if text and text.strip():
             return text.strip()
     except Exception:
         pass
 
-    # High-accuracy fallback for seeded invoice images in DEMO_MODE or offline
-    filename = image_path.name.lower()
-    if "murugan" in filename:
-        return (
-            "MURUGAN TRADERS - WHOLESALE KIRANA\n"
-            "1. Ponni Rice 50 kg @ Rs 52.00 = Rs 2600\n"
-            "2. Toor Dal 20 kg @ Rs 135.00 = Rs 2700\n"
-            "3. Sunflower Oil 1L 10 pcs @ Rs 132 = Rs 1320\n"
-            "TOTAL: Rs 6620.00"
-        )
-    elif "lakshmi" in filename:
-        return (
-            "LAKSHMI WHOLESALE DISTRIBUTORS\n"
-            "1. Crystal Sugar 50 kg @ Rs 42.00 = Rs 2100\n"
-            "2. Tata Salt 1kg 30 pcs @ Rs 22.00 = Rs 660\n"
-            "3. Parle-G Biscuit 40 pcs @ Rs 8.50 = Rs 340\n"
-            "TOTAL: Rs 3100.00"
-        )
+    # 2. Dynamic Vision LLM (Groq Llama 3.2 Vision) if API key is provided
+    groq_key = settings.GROQ_API_KEY or os.getenv("GROQ_API_KEY")
+    if groq_key:
+        try:
+            b64_img = base64.b64encode(image_bytes).decode("utf-8")
+            ext = image_path.suffix.lstrip(".").lower() or "png"
+            if ext == "jpg":
+                ext = "jpeg"
+            mime_type = f"image/{ext}"
 
-    # General OCR template parse
-    return "MURUGAN TRADERS\n50 kg Ponni rice at 52 per kg total 2600"
+            payload = {
+                "model": "llama-3.2-11b-vision-preview",
+                "messages": [
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "Extract all printed Kirana invoice text verbatim line by line: Supplier name, items, quantities, rates, and total. Return plain text only."
+                            },
+                            {
+                                "type": "image_url",
+                                "image_url": {
+                                    "url": f"data:{mime_type};base64,{b64_img}"
+                                }
+                            }
+                        ]
+                    }
+                ],
+                "temperature": 0.1,
+                "max_tokens": 500,
+            }
+            with httpx.Client(timeout=15.0) as client:
+                res = client.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
+                    json=payload,
+                )
+                if res.status_code == 200:
+                    data = res.json()
+                    extracted = data["choices"][0]["message"]["content"].strip()
+                    if extracted:
+                        return extracted
+        except Exception:
+            pass
+
+    return ""
 
 
 @ocr_router.post("/scan")
@@ -98,11 +126,16 @@ async def scan_invoice(
         f.write(contents)
 
     ocr_text = perform_ocr_extract(saved_path, contents)
+    if not ocr_text or not ocr_text.strip():
+        raise HTTPException(
+            status_code=400,
+            detail="Could not extract text from invoice image. Please ensure image is legible or configure GROQ_API_KEY for dynamic AI Vision OCR."
+        )
 
-    # Auto convert OCR text into VoiceInput row for Tier B matching and Save
+    # Convert OCR text into VoiceInput row for matching and confirmation
     from app.models import VoiceInput
-    from app.voice_translator import mock_or_rule_translate
-    trans = mock_or_rule_translate(ocr_text, "en")
+    from app.voice_translator import dynamic_translate_kirana_speech
+    trans = dynamic_translate_kirana_speech(ocr_text, "en")
 
     voice_input = VoiceInput(
         user_id=current_user.id,
