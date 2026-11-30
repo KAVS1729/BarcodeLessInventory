@@ -34,7 +34,7 @@ from app.schemas import (
 )
 from app.security import get_current_user, require_owner
 from app.voice_executor import execute_voice_confirmation, execute_voice_undo
-from app.voice_matcher import match_product_for_line
+from app.voice_matcher import match_product_for_line, get_current_stock_display
 from app.voice_parser import parse_english_kirana_text
 from app.voice_translator import mock_or_rule_translate
 
@@ -166,7 +166,8 @@ def parse_voice(
         item_label = matched_lines[0].item_name if matched_lines else "Item"
         qty_label = f"{matched_lines[0].quantity} {matched_lines[0].unit}" if matched_lines else ""
         if parsed.intent == "LOOSE_STOCK_SOLD":
-            summary_prompt = f"Sold {qty_label} {item_label}"
+            is_stock_out_term = any(w in original_raw.lower() for w in ["remove", "stock out", "stockout", "reduce", "deduct", "minus", "நீக்கு", "குறை"])
+            summary_prompt = f"Stock out {qty_label} {item_label}" if is_stock_out_term else f"Sold {qty_label} {item_label}"
         elif parsed.intent == "STOCK_UPDATE":
             summary_prompt = f"Update {item_label} stock to {qty_label}"
         else:
@@ -183,7 +184,7 @@ def parse_voice(
             summary_prompt = f"{vendor_display}, {count} items, Rs {tot:g}"
     elif parsed.intent == "SUPPLIER_QUERY":
         tier = "QUERY"
-        summary_prompt = f"{parsed.vendor_name or 'Supplier'} stock check"
+        summary_prompt = f"{parsed.vendor_name or 'Supplier'} suggested reorder list"
     else:
         tier = "ORDER_DRAFT"
         summary_prompt = f"Draft order for {parsed.vendor_name or 'Supplier'}"
@@ -191,11 +192,12 @@ def parse_voice(
     # Handle SUPPLIER_QUERY payload data
     supplier_query_data = None
     if parsed.intent == "SUPPLIER_QUERY" and supplier_id:
+        sup_obj = db.query(Supplier).filter(Supplier.id == supplier_id).first()
         supplier_products = db.query(SupplierProduct).filter(SupplierProduct.supplier_id == supplier_id).all()
         sheet_items = []
         for sp in supplier_products:
             p = sp.product
-            curr_stock = p.loose_stock_base / Decimal("1000") if p.is_loose and p.base_unit in ["g", "ml"] else p.packed_stock
+            curr_stock = get_current_stock_display(p)
             cost_flag = (sp.prev_cost is not None and sp.last_cost != sp.prev_cost)
             needed = max(Decimal("0"), p.target_stock - curr_stock)
             # Round up to pack_size
@@ -221,7 +223,8 @@ def parse_voice(
         sheet_items.sort(key=lambda x: (not x["is_low"], x["current_stock"]))
         supplier_query_data = {
             "supplier_id": supplier_id,
-            "supplier_name": parsed.vendor_name,
+            "supplier_name": sup_obj.name if sup_obj else parsed.vendor_name,
+            "phone": sup_obj.phone if sup_obj else None,
             "items": sheet_items,
         }
 

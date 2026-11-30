@@ -16,16 +16,43 @@ def parse_english_kirana_text(english_text: str, original_raw: str = "") -> Pars
     raw = original_raw if original_raw else cleaned
     lower = cleaned.lower()
 
-    # 1. Check SUPPLIER_QUERY: e.g. "Murugan Traders arrived, what do we need?"
-    if "arrived" in lower or "what do we need" in lower or "what need" in lower or "enna venum" in lower:
-        vendor_match = re.search(r"^(.*?)\s+(?:arrived|vandhachu|aaya)", cleaned, re.IGNORECASE)
-        vendor = vendor_match.group(1).strip() if vendor_match else "Murugan Traders"
+    # 1. Check SUPPLIER_QUERY: e.g. "Murugan Traders", "murugan traders", "Murugan Traders arrived, what do we need?", "Murugan traders reorder"
+    known_suppliers_map = {
+        "murugan": "Murugan Traders",
+        "morgan": "Murugan Traders",
+        "morugan": "Murugan Traders",
+        "murgan": "Murugan Traders",
+        "lakshmi": "Lakshmi Wholesale",
+        "laxmi": "Lakshmi Wholesale",
+        "annapoorna": "Annapoorna Agencies",
+        "annapurna": "Annapoorna Agencies",
+    }
+    has_supplier_keyword = False
+    matched_vendor = None
+    for kw, vname in known_suppliers_map.items():
+        if kw in lower:
+            has_supplier_keyword = True
+            matched_vendor = vname
+            break
+
+    is_query_phrase = any(w in lower for w in [
+        "arrived", "what do we need", "what need", "enna venum", "reorder", "suggest",
+        "suggestion", "suggestions", "order sheet", "theva", "need", "vandhachu", "aaya"
+    ])
+    has_cost = bool(re.search(r"(?:price|rate|cost|\bat\b|@|\brs\.?\b|\binr\b|₹|ரூபா|रुपये)\s*[:=]?\s*\d+", lower))
+    has_stock_in_action = any(w in lower for w in ["received", "invoice", "bill", "stock in", "stockin", "சேர்", "சேர்த்தாச்சு", "daalo"])
+    has_item_qty = bool(re.search(r"\b\d+(?:\.\d+)?\s*(?:kg|kilo|g|gram|l|litre|liter|ml|pcs|piece|pieces|packet|packets|pack|boxes)\b", lower))
+
+    # Trigger SUPPLIER_QUERY if:
+    # 1. It explicitly asks what's needed / arrived / reorder from a supplier
+    # 2. Or the user spelled a supplier name without cost, without stock in action, and without item quantity!
+    if has_supplier_keyword and (is_query_phrase or (not has_cost and not has_stock_in_action and not has_item_qty)):
         line = ParsedLineSchema(
             intent=INTENT_SUPPLIER_QUERY,
             raw_text=raw,
-            vendor_name=vendor,
+            vendor_name=matched_vendor,
         )
-        return ParsedPayloadSchema(intent=INTENT_SUPPLIER_QUERY, vendor_name=vendor, lines=[line])
+        return ParsedPayloadSchema(intent=INTENT_SUPPLIER_QUERY, vendor_name=matched_vendor, lines=[line])
 
     # 2. Check ORDER_DRAFT: e.g. "Order 50 kg rice and 20 kg sugar"
     if lower.startswith("order") or "order podu" in lower:
@@ -121,15 +148,23 @@ def parse_english_kirana_text(english_text: str, original_raw: str = "") -> Pars
         )
         return ParsedPayloadSchema(intent=INTENT_LOOSE_ADD, lines=[line])
 
-    # 5. Check LOOSE_STOCK_SOLD: e.g. "Sold 2 kg Toor dal" or "toor dal 2kg sold" or "2 kg toor dal வித்தாச்சு"
-    has_supplier = any(w in lower for w in ["murugan", "morgan", "morugan", "murgan", "lakshmi", "laxmi", "annapoorna", "annapurna", "wholesale", "trader", "traders"])
-    is_sold_keyword = bool(re.search(r"\b(?:sold|bika|becha|vithachu)\b|வித்தாச்சு|(?<!whole)\bsale\b", lower))
+    # 5. Check Stock Out / Stock Removal / Sold:
+    # e.g. "Remove 5 pcs Tata Salt from inventory stock"
+    #      "Stock out 10 pcs Gold Winner Sunflower Oil"
+    #      "Remove 2 kg Ponni rice from stock"
+    #      "Reduce 3 packets Aashirvaad Atta"
+    #      "Sold 2 kg Toor dal" or "toor dal 2kg sold" or "2 kg toor dal வித்தாச்சு"
+    has_supplier_bill = any(w in lower for w in ["murugan", "morgan", "morugan", "murgan", "lakshmi", "laxmi", "annapoorna", "annapurna", "wholesale", "trader", "traders"]) and any(w in lower for w in ["from", "received", "bill", "invoice"])
+    is_stock_out_keyword = bool(re.search(
+        r"\b(?:sold|bika|becha|vithachu|sale|remove|stock\s*out|stockout|reduce|deduct|minus|kam\s*karo|hatao|nikalo|take\s*out)\b|வித்தாச்சு|நீக்கு|குறை",
+        lower
+    ))
     has_cost = bool(re.search(r"(?:price|rate|cost|\bat\b|@|\brs\.?\b|\binr\b|₹|ரூபா|रुपये)\s*[:=]?\s*\d+", lower))
 
-    if is_sold_keyword and not has_supplier and not has_cost:
+    if is_stock_out_keyword and not has_supplier_bill and not has_cost:
         qty_match = re.search(r"(\d+(?:\.\d+)?)\s*(kg|kilo|g|gram|l|litre|liter|ml|pcs|piece|pieces|packet|packets|pack|boxes)\b", cleaned, re.IGNORECASE)
         qty = Decimal("1")
-        unit = "kg"
+        unit = "pcs"
         if qty_match:
             qty = Decimal(qty_match.group(1))
             unit = qty_match.group(2).lower()
@@ -141,10 +176,16 @@ def parse_english_kirana_text(english_text: str, original_raw: str = "") -> Pars
                 unit = "g"
             elif unit in ["litre", "liter"]:
                 unit = "l"
+        else:
+            num_match = re.search(r"\b(\d+(?:\.\d+)?)\b", cleaned)
+            if num_match:
+                qty = Decimal(num_match.group(1))
 
         name = cleaned
-        name = re.sub(r"\b(?:sold|bika|becha|vithachu|sale)\b|வித்தாச்சு", " ", name, flags=re.IGNORECASE)
+        name = re.sub(r"\b(?:sold|bika|becha|vithachu|sale|remove|stock\s*out|stockout|reduce|deduct|minus|kam\s*karo|hatao|nikalo|take\s*out)\b|வித்தாச்சு|நீக்கு|குறை", " ", name, flags=re.IGNORECASE)
+        name = re.sub(r"\b(?:from\s+inventory\s+stock|from\s+inventory|from\s+stock|to\s+stock|inventory\s+stock|inventory|stock|the\s+item|specific\s+item|item|particular\s+item|the|specific|particular)\b", " ", name, flags=re.IGNORECASE)
         name = re.sub(r"\d+(?:\.\d+)?\s*(?:kg|kilo|g|gram|l|litre|liter|ml|pcs|piece|pieces|packet|packets|pack|boxes)\b", " ", name, flags=re.IGNORECASE)
+        name = re.sub(r"\b\d+(?:\.\d+)?\b", " ", name)
         name = re.sub(r"[,;:\-_]+", " ", name)
         name = " ".join(name.split()).strip()
 

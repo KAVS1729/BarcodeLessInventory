@@ -219,8 +219,8 @@ def execute_voice_confirmation(
                     sp.last_cost = new_cost
                     sp.last_bill_date = datetime.now(timezone.utc)
 
-            # Check if cost is higher -> create PriceAlert
-            if new_cost > old_cost and old_cost > 0:
+            # Check if cost price changed -> create PriceAlert to maintain target margin
+            if old_cost > 0 and new_cost and new_cost != old_cost:
                 cat_margin = db.query(CategoryMargin).filter(CategoryMargin.category == prod.category).first()
                 target_pct = cat_margin.target_margin_pct if cat_margin else Decimal("18.00")
                 suggested_price = (new_cost / (Decimal("1") - (target_pct / Decimal("100")))).quantize(Decimal("1.00"))
@@ -242,20 +242,29 @@ def execute_voice_confirmation(
             # Update product base cost price
             prod.cost_price = new_cost
 
+        curr_disp = get_current_stock_display(prod)
+        needed = max(Decimal("0"), prod.target_stock - curr_disp)
+        pack = prod.pack_size if prod.pack_size and prod.pack_size > 0 else Decimal("1")
+        sugg_reorder = (Decimal((needed / pack).__ceil__()) * pack) if needed > 0 else Decimal("0")
+        is_low = curr_disp <= prod.reorder_level
+
         updated_products.append({
             "product_id": prod.id,
             "product_name": prod.name,
             "new_packed_stock": float(prod.packed_stock),
-            "new_loose_stock_display": float(get_current_stock_display(prod)),
+            "new_loose_stock_display": float(curr_disp),
             "unit": prod.display_unit,
+            "suggested_reorder": float(sugg_reorder),
+            "is_low": is_low,
         })
 
     # Summary message under 8 words in spoken/preferred language
     if payload.intent == "LOOSE_STOCK_SOLD":
         first_prod = updated_products[0] if updated_products else None
-        left = first_prod["new_loose_stock_display"] if first_prod else 0
-        unit = first_prod["unit"] if first_prod else "kg"
-        message = f"Done. {left:g} {unit} left."
+        p_name = first_prod["product_name"] if first_prod else "Item"
+        left = first_prod["new_packed_stock"] if (first_prod and first_prod["new_packed_stock"] > 0) else (first_prod["new_loose_stock_display"] if first_prod else 0)
+        unit = first_prod["unit"] if first_prod else "pcs"
+        message = f"Stock out {p_name}. {left:g} {unit} left."
     elif payload.intent == "LOOSE_STOCK_ADD":
         first_prod = updated_products[0] if updated_products else None
         left = first_prod["new_loose_stock_display"] if first_prod else 0
@@ -268,6 +277,9 @@ def execute_voice_confirmation(
         unit = first_prod["unit"] if first_prod else "pcs"
         message = f"Updated {p_name} stock to {left:g} {unit}."
     else:
+        message = f"Saved {payload.vendor_name or 'Wholesale'}. Stock updated."
+        if created_alerts_count > 0:
+            message += f" ⚠️ Price alert: {created_alerts_count} item cost changed! Check suggested selling price."
         v_name = payload.vendor_name or "Bill"
         message = f"Saved {v_name}. Stock updated."
 

@@ -192,6 +192,8 @@ class PriceAlert(Base):
     resolved_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=utcnow, nullable=False)
 
+    product = relationship("Product")
+
 
 class DraftOrder(Base):
     __tablename__ = "draft_orders"

@@ -253,15 +253,16 @@ def dynamic_translate_kirana_speech(text: str, pref_lang: str = None) -> dict:
                 "uncertain_terms": [],
             }
 
-    # C. Check Sold (Strict check: never treat 'wholesale' or supplier names as retail sold)
-    is_sold = ("wholesale" not in lower) and not any(s in lower for s in ["murugan", "lakshmi", "annapoorna", "traders"]) and (
-        bool(re.search(r"\b(sold|bika|becha|vithachu|sale\s*aachu)\b|(?<!whole)\bsale\b", lower)) or "வித்தாச்சு" in lower
+    # C. Check Sold / Stock Out / Remove
+    is_stock_out = ("wholesale" not in lower) and not any(s in lower for s in ["traders", "invoice", "bill"]) and (
+        bool(re.search(r"\b(sold|bika|becha|vithachu|sale\s*aachu|remove|stock\s*out|stockout|reduce|deduct|minus|kam\s*karo|hatao|nikalo|take\s*out)\b|(?<!whole)\bsale\b", lower))
+        or any(w in lower for w in ["வித்தாச்சு", "நீக்கு", "குறை"])
     )
-    if is_sold:
-        clean_sold = re.sub(r"(?:வித்தாச்சு|sold|bika|becha|sale\s*aachu)", "", working_text, flags=re.IGNORECASE).strip()
+    if is_stock_out:
+        clean_sold = re.sub(r"(?:வித்தாச்சு|நீக்கு|குறை|sold|bika|becha|sale\s*aachu|remove|stock\s*out|stockout|reduce|deduct|minus|kam\s*karo|hatao|nikalo|take\s*out)", "", working_text, flags=re.IGNORECASE).strip()
         return {
             "detected_language": lang,
-            "english_text": f"Sold {clean_sold}".strip(),
+            "english_text": f"Remove {clean_sold} from stock".strip() if any(w in lower for w in ["remove", "stock out", "reduce", "deduct", "நீக்கு", "குறை"]) else f"Sold {clean_sold}".strip(),
             "number_words_converted": converted_numbers,
             "uncertain_terms": [],
         }

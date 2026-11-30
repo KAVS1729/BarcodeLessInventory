@@ -280,7 +280,7 @@ export default function App() {
       if (parseRes.intent === 'SUPPLIER_QUERY') {
         setSelectedSupplierId(parseRes.matched_supplier_id);
         setSupplierSheet(parseRes.supplier_query_result);
-        setActiveTab('supplier');
+        setMatchedCard(parseRes);
         showToast(parseRes.summary_prompt, user?.preferred_language);
       } else {
         setMatchedCard(parseRes);
@@ -340,11 +340,19 @@ export default function App() {
       setTranslation(null);
       setSpokenText('');
 
-      // Immediately refresh live stock and dashboard
+      // Immediately refresh live stock, price alerts and dashboard
       loadStock();
+      loadPriceAlerts();
       if (user?.role === 'owner') {
-        loadPriceAlerts();
         loadDashboardStats();
+      }
+
+      // Automatically refresh suggested reorders if supplier reorder sheet is active
+      const activeSupId = selectedSupplierId || (supplierSheet && supplierSheet.supplier_id);
+      if (activeSupId) {
+        apiRequest(`/inventory/suppliers/${activeSupId}/order-sheet`)
+          .then(sheet => setSupplierSheet(sheet))
+          .catch(() => {});
       }
     } catch (err) {
       alert(err.message);
@@ -722,8 +730,8 @@ export default function App() {
                 {/* TIER A: Loose Stock (Sold / Add) -> Under 8 words + Big OK button */}
                 {matchedCard.tier === 'A' && (
                   <div className="space-y-4 text-center">
-                    <span className="text-xs font-bold bg-emerald-100 text-emerald-900 px-3 py-1 rounded-full uppercase">
-                      Confirm Stock Change
+                    <span className={`text-xs font-bold px-3 py-1 rounded-full uppercase ${matchedCard.intent === 'LOOSE_STOCK_SOLD' ? 'bg-amber-100 text-amber-900' : 'bg-emerald-100 text-emerald-900'}`}>
+                      {matchedCard.intent === 'LOOSE_STOCK_SOLD' ? 'Stock Out / Remove Stock' : 'Confirm Stock Change'}
                     </span>
 
                     {/* Line 1 Large */}
@@ -860,6 +868,85 @@ export default function App() {
                         className="tap-btn bg-slate-200 hover:bg-slate-300 text-slate-800 text-lg font-bold"
                       >
                         OTHER (New)
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* TIER QUERY: Supplier Suggested Reorder List */}
+                {(matchedCard.tier === 'QUERY' || matchedCard.intent === 'SUPPLIER_QUERY') && (
+                  <div className="space-y-4">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-bold bg-amber-100 text-amber-900 px-3 py-1 rounded-full uppercase">
+                        Suggested Reorder List
+                      </span>
+                      <span className="text-xs text-slate-600">
+                        Supplier: <strong className="text-slate-900">{matchedCard.vendor_name || 'Murugan Traders'}</strong>
+                      </span>
+                    </div>
+
+                    <h3 className="text-xl font-black text-slate-900">
+                      📦 {matchedCard.vendor_name || 'Supplier'} Reorder Suggestions
+                    </h3>
+
+                    {matchedCard.supplier_query_result?.items?.length > 0 ? (
+                      <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto pr-1">
+                        {matchedCard.supplier_query_result.items.map((it, idx) => (
+                          <div key={idx} className="py-2.5 flex items-center justify-between">
+                            <div>
+                              <div className="flex items-center gap-2">
+                                <span className="font-bold text-sm text-slate-800">{it.name}</span>
+                                {it.is_low && <span className="text-[10px] bg-red-100 text-red-800 font-bold px-1.5 py-0.5 rounded">Low Stock</span>}
+                                {it.cost_changed && <span className="text-[10px] bg-amber-100 text-amber-800 font-bold px-1.5 py-0.5 rounded">Cost Changed</span>}
+                              </div>
+                              <span className="text-xs text-slate-600">
+                                Stock: {it.current_stock} {it.unit} &bull; Target: {it.target_stock} {it.unit}
+                              </span>
+                            </div>
+                            <div className="text-right">
+                              <span className="text-xs text-slate-600 block">Suggested Reorder</span>
+                              <span className="text-base font-black text-orange-600">
+                                {it.suggested_reorder} {it.unit}
+                              </span>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    ) : (
+                      <p className="text-sm text-slate-600">All products are adequately stocked for this supplier.</p>
+                    )}
+
+                    <div className="flex gap-2 pt-2">
+                      <button
+                        onClick={async () => {
+                          const items = (matchedCard.supplier_query_result?.items || []).filter(i => i.suggested_reorder > 0).map(i => ({
+                            product_id: i.product_id,
+                            name: i.name,
+                            quantity: i.suggested_reorder,
+                            unit: i.unit,
+                          }));
+                          if (!items.length) return alert('No low stock items needed right now');
+                          const draft = await apiRequest('/inventory/draft-orders', {
+                            method: 'POST',
+                            body: JSON.stringify({
+                              supplier_id: matchedCard.matched_supplier_id || matchedCard.supplier_query_result?.supplier_id,
+                              items: items,
+                            }),
+                          });
+                          alert(`Draft Order Created!\n\n${draft.share_text}`);
+                        }}
+                        className="flex-1 tap-btn bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold"
+                      >
+                        Create & Export Draft Order
+                      </button>
+                      <button
+                        onClick={() => {
+                          setActiveTab('supplier');
+                          if (matchedCard.matched_supplier_id) setSelectedSupplierId(matchedCard.matched_supplier_id);
+                        }}
+                        className="tap-btn bg-orange-100 hover:bg-orange-200 text-orange-900 text-sm font-bold px-4"
+                      >
+                        View in Suppliers Tab
                       </button>
                     </div>
                   </div>

@@ -263,23 +263,29 @@ def delete_product(
 @inventory_router.get("/price-alerts")
 def get_price_alerts(
     db: Session = Depends(get_db),
-    current_user: User = Depends(require_owner),
+    current_user: User = Depends(get_current_user),
 ):
     alerts = db.query(PriceAlert).filter(PriceAlert.status == "PENDING").order_by(PriceAlert.created_at.desc()).all()
     results = []
     for a in alerts:
-        p = a.product
+        p = a.product or db.query(Product).filter(Product.id == a.product_id).first()
+        diff = float(a.new_cost - a.old_cost)
+        if diff > 0:
+            prompt_str = f"{p.name if p else 'Item'} cost up Rs {diff:g}. New price Rs {float(a.suggested_selling_price):g} to keep margin?"
+        else:
+            prompt_str = f"{p.name if p else 'Item'} cost changed by Rs {diff:g}. Adjust price to Rs {float(a.suggested_selling_price):g}?"
+
         results.append({
             "id": a.id,
             "product_id": a.product_id,
             "product_name": p.name if p else "Product",
             "old_cost": float(a.old_cost),
             "new_cost": float(a.new_cost),
-            "diff_cost": float(a.new_cost - a.old_cost),
+            "diff_cost": diff,
             "old_selling_price": float(a.old_selling_price),
             "suggested_selling_price": float(a.suggested_selling_price),
             "margin_change_pct": float(a.margin_change_pct),
-            "prompt": f"{p.name if p else 'Item'} cost up Rs {float(a.new_cost - a.old_cost):g}. New price Rs {float(a.suggested_selling_price):g}?",
+            "prompt": prompt_str,
             "created_at": a.created_at.isoformat(),
         })
     return results
@@ -395,6 +401,7 @@ def get_suppliers(db: Session = Depends(get_db)):
 
 
 @inventory_router.get("/suppliers/{supplier_id}/sheet")
+@inventory_router.get("/suppliers/{supplier_id}/order-sheet")
 def get_supplier_sheet(supplier_id: int, db: Session = Depends(get_db)):
     sup = db.query(Supplier).filter(Supplier.id == supplier_id).first()
     if not sup:
