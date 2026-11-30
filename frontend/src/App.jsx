@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   Mic, MicOff, Volume2, ArrowLeft, RefreshCw, Undo2, CheckCircle2,
-  AlertTriangle, Package, Store, TrendingUp, Bell, FileText, ChevronRight
+  AlertTriangle, Package, Store, TrendingUp, Bell, FileText, ChevronRight,
+  Plus, Search, Edit3, Trash2, X
 } from 'lucide-react';
 import { apiRequest } from './services/api';
 
@@ -34,6 +35,27 @@ export default function App() {
   const [priceAlerts, setPriceAlerts] = useState([]);
   const [needsAttention, setNeedsAttention] = useState([]);
   const [dashboardStats, setDashboardStats] = useState(null);
+
+  // Product Management & Stock Adjustment States
+  const [showAddProductModal, setShowAddProductModal] = useState(false);
+  const [editingProduct, setEditingProduct] = useState(null);
+  const [stockSearchQuery, setStockSearchQuery] = useState('');
+  const [newProductForm, setNewProductForm] = useState({
+    name: '',
+    category: 'Groceries',
+    brand: 'Store Brand',
+    size_or_variant: 'Standard',
+    is_loose: false,
+    display_unit: 'pcs',
+    packed_stock: '0',
+    loose_stock: '0',
+    cost_price: '0',
+    selling_price: '0',
+    reorder_level: '5',
+  });
+  const [editStockValue, setEditStockValue] = useState('');
+  const [editSellPrice, setEditSellPrice] = useState('');
+  const [editCostPrice, setEditCostPrice] = useState('');
 
   // Web Speech recognition & MediaRecorder refs & Auto-send timer
   const recognitionRef = useRef(null);
@@ -357,6 +379,88 @@ export default function App() {
       const data = await apiRequest(`/inventory/stock?view_type=${stockFilter}`);
       setStockList(data);
     } catch (e) {}
+  };
+
+  const handleCreateProduct = async (e) => {
+    e.preventDefault();
+    if (!newProductForm.name.trim()) return;
+    setLoading(true);
+    try {
+      const res = await apiRequest('/inventory/products', {
+        method: 'POST',
+        body: JSON.stringify({
+          name: newProductForm.name.trim(),
+          category: newProductForm.category,
+          brand: newProductForm.brand,
+          size_or_variant: newProductForm.size_or_variant,
+          is_loose: newProductForm.is_loose,
+          display_unit: newProductForm.display_unit,
+          packed_stock: parseFloat(newProductForm.packed_stock || 0),
+          loose_stock: parseFloat(newProductForm.loose_stock || 0),
+          cost_price: parseFloat(newProductForm.cost_price || 0),
+          selling_price: parseFloat(newProductForm.selling_price || 0),
+          reorder_level: parseFloat(newProductForm.reorder_level || 5),
+        }),
+      });
+      showToast(`Added ${res.name} to inventory!`);
+      setShowAddProductModal(false);
+      setNewProductForm({
+        name: '',
+        category: 'Groceries',
+        brand: 'Store Brand',
+        size_or_variant: 'Standard',
+        is_loose: false,
+        display_unit: 'pcs',
+        packed_stock: '0',
+        loose_stock: '0',
+        cost_price: '0',
+        selling_price: '0',
+        reorder_level: '5',
+      });
+      loadStock();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleUpdateProductStock = async (e) => {
+    e.preventDefault();
+    if (!editingProduct) return;
+    setLoading(true);
+    try {
+      const res = await apiRequest(`/inventory/products/${editingProduct.id}/stock`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          new_stock: parseFloat(editStockValue || 0),
+          selling_price: editSellPrice ? parseFloat(editSellPrice) : undefined,
+          cost_price: editCostPrice ? parseFloat(editCostPrice) : undefined,
+        }),
+      });
+      showToast(res.message);
+      setEditingProduct(null);
+      loadStock();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleDeleteProduct = async (productId, productName) => {
+    if (!window.confirm(`Are you sure you want to remove "${productName}" from inventory?`)) return;
+    setLoading(true);
+    try {
+      const res = await apiRequest(`/inventory/products/${productId}`, { method: 'DELETE' });
+      showToast(res.message);
+      setEditingProduct(null);
+      loadStock();
+    } catch (err) {
+      alert(err.message);
+    } finally {
+      setLoading(false);
+    }
   };
 
   const loadSuppliers = async () => {
@@ -781,14 +885,48 @@ export default function App() {
         {/* --- TAB 2: STOCK (Loose vs Packed) --- */}
         {activeTab === 'stock' && (
           <div className="space-y-3">
-            <div className="flex items-center justify-between">
-              <h2 className="text-xl font-extrabold text-slate-900">Store Inventory</h2>
-              <div className="flex gap-1 bg-white p-1 rounded-2xl border text-xs font-semibold">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2">
+                <h2 className="text-xl font-extrabold text-slate-900">Store Inventory</h2>
+                <span className="text-xs font-bold bg-slate-200 text-slate-800 px-2 py-0.5 rounded-full">
+                  {stockList.length} items
+                </span>
+                <button
+                  onClick={loadStock}
+                  title="Refresh Stock"
+                  className="p-1.5 text-slate-500 hover:text-orange-600 rounded-lg hover:bg-slate-100 transition"
+                >
+                  <RefreshCw className="w-4 h-4" />
+                </button>
+              </div>
+
+              <button
+                onClick={() => setShowAddProductModal(true)}
+                className="tap-btn bg-orange-600 hover:bg-orange-700 text-white font-bold text-xs px-3.5 py-2 rounded-xl flex items-center justify-center gap-1.5 shadow-md shadow-orange-600/20"
+              >
+                <Plus className="w-4 h-4" /> Add New Stock Item
+              </button>
+            </div>
+
+            {/* Search Bar & Filters */}
+            <div className="flex flex-col sm:flex-row gap-2 items-stretch sm:items-center justify-between">
+              <div className="relative flex-1">
+                <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  placeholder="Search stock by item name..."
+                  value={stockSearchQuery}
+                  onChange={(e) => setStockSearchQuery(e.target.value)}
+                  className="w-full pl-9 pr-3 py-2 rounded-xl border border-slate-200 text-sm focus:ring-2 focus:ring-orange-500 focus:outline-none bg-white"
+                />
+              </div>
+
+              <div className="flex gap-1 bg-white p-1 rounded-2xl border text-xs font-semibold overflow-x-auto">
                 {['all', 'loose', 'packed', 'low'].map((f) => (
                   <button
                     key={f}
                     onClick={() => setStockFilter(f)}
-                    className={`px-3 py-1.5 rounded-xl uppercase ${stockFilter === f ? 'bg-orange-600 text-white' : 'text-slate-600'}`}
+                    className={`px-3 py-1.5 rounded-xl uppercase whitespace-nowrap ${stockFilter === f ? 'bg-orange-600 text-white font-bold' : 'text-slate-600'}`}
                   >
                     {f}
                   </button>
@@ -796,9 +934,12 @@ export default function App() {
               </div>
             </div>
 
+            {/* Products Grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-              {stockList.map((p) => (
-                <div key={p.id} className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between">
+              {stockList
+                .filter(p => !stockSearchQuery.trim() || p.name.toLowerCase().includes(stockSearchQuery.toLowerCase()))
+                .map((p) => (
+                <div key={p.id} className="bg-white p-4 rounded-2xl border border-slate-200 shadow-sm flex flex-col justify-between hover:border-orange-300 transition">
                   <div>
                     <div className="flex items-start justify-between">
                       <span className="font-bold text-base text-slate-900">{p.name}</span>
@@ -809,21 +950,270 @@ export default function App() {
                     <span className="text-xs text-slate-600">{p.category} &bull; {p.size_or_variant}</span>
                   </div>
 
-                  <div className="mt-3 pt-2 border-t flex items-center justify-between">
-                    <div>
-                      <span className="text-xs text-slate-600 block">Current Stock</span>
-                      <span className={`text-lg font-black ${p.is_low ? 'text-red-600' : 'text-slate-900'}`}>
-                        {p.current_stock_display} {p.display_unit}
-                      </span>
+                  <div className="mt-3 pt-2 border-t space-y-2">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <span className="text-xs text-slate-500 block">Current Stock</span>
+                        <span className={`text-lg font-black ${p.is_low ? 'text-red-600' : 'text-slate-900'}`}>
+                          {p.current_stock_display} {p.display_unit}
+                        </span>
+                      </div>
+                      <div className="text-right">
+                        <span className="text-xs text-slate-500 block">Sell Price</span>
+                        <span className="text-sm font-bold text-slate-800">Rs {p.selling_price}</span>
+                      </div>
                     </div>
-                    <div className="text-right">
-                      <span className="text-xs text-slate-600 block">Sell Price</span>
-                      <span className="text-sm font-bold text-slate-800">Rs {p.selling_price}</span>
+
+                    <div className="pt-1 flex items-center justify-between">
+                      <span className="text-[11px] text-slate-400">Cost: Rs {p.cost_price}</span>
+                      <button
+                        onClick={() => {
+                          setEditingProduct(p);
+                          setEditStockValue(p.current_stock_display);
+                          setEditSellPrice(p.selling_price);
+                          setEditCostPrice(p.cost_price);
+                        }}
+                        className="text-xs bg-slate-50 hover:bg-orange-50 hover:text-orange-600 text-slate-700 font-bold px-2.5 py-1 rounded-lg border border-slate-200 flex items-center gap-1 transition"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" /> Adjust Stock
+                      </button>
                     </div>
                   </div>
                 </div>
               ))}
             </div>
+
+            {/* Modal 1: Add New Product */}
+            {showAddProductModal && (
+              <div className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4 overflow-y-auto">
+                <div className="bg-white rounded-3xl max-w-lg w-full p-6 space-y-4 shadow-2xl my-8">
+                  <div className="flex items-center justify-between border-b pb-3">
+                    <h3 className="text-lg font-extrabold text-slate-900 flex items-center gap-2">
+                      <Plus className="w-5 h-5 text-orange-600" /> Add New Stock Item
+                    </h3>
+                    <button onClick={() => setShowAddProductModal(false)} className="text-slate-400 hover:text-slate-700">
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
+
+                  <form onSubmit={handleCreateProduct} className="space-y-3">
+                    <div>
+                      <label className="text-xs font-bold text-slate-700">Product Name *</label>
+                      <input
+                        required
+                        type="text"
+                        placeholder="e.g. Sunfeast Yippee Noodles, Saffola Gold Oil"
+                        value={newProductForm.name}
+                        onChange={(e) => setNewProductForm({ ...newProductForm, name: e.target.value })}
+                        className="w-full mt-1 p-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-orange-500 focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="text-xs font-bold text-slate-700">Category</label>
+                        <select
+                          value={newProductForm.category}
+                          onChange={(e) => setNewProductForm({ ...newProductForm, category: e.target.value })}
+                          className="w-full mt-1 p-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-orange-500 focus:outline-none"
+                        >
+                          <option value="Groceries">Groceries</option>
+                          <option value="Pulses">Pulses & Dals</option>
+                          <option value="Rice & Grains">Rice & Grains</option>
+                          <option value="Oils & Ghee">Oils & Ghee</option>
+                          <option value="Snacks & Biscuits">Snacks & Biscuits</option>
+                          <option value="Beverages">Beverages</option>
+                          <option value="Spices">Spices & Masala</option>
+                          <option value="Personal Care">Personal Care</option>
+                          <option value="Dairy & Bakery">Dairy & Bakery</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="text-xs font-bold text-slate-700">Stock Type</label>
+                        <select
+                          value={newProductForm.is_loose ? 'loose' : 'packed'}
+                          onChange={(e) => {
+                            const isL = e.target.value === 'loose';
+                            setNewProductForm({
+                              ...newProductForm,
+                              is_loose: isL,
+                              display_unit: isL ? 'kg' : 'pcs'
+                            });
+                          }}
+                          className="w-full mt-1 p-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-orange-500 focus:outline-none"
+                        >
+                          <option value="packed">Packed (Barcode/Unit)</option>
+                          <option value="loose">Loose (Gram/Kilo/Litre)</option>
+                        </select>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="text-xs font-bold text-slate-700">Display Unit</label>
+                        <select
+                          value={newProductForm.display_unit}
+                          onChange={(e) => setNewProductForm({ ...newProductForm, display_unit: e.target.value })}
+                          className="w-full mt-1 p-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-orange-500 focus:outline-none"
+                        >
+                          <option value="pcs">pcs (Pieces/Packets)</option>
+                          <option value="kg">kg (Kilograms)</option>
+                          <option value="g">g (Grams)</option>
+                          <option value="L">L (Litres)</option>
+                          <option value="ml">ml (Millilitres)</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="text-xs font-bold text-slate-700">Initial Stock Quantity</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          placeholder="e.g. 20"
+                          value={newProductForm.is_loose ? newProductForm.loose_stock : newProductForm.packed_stock}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (newProductForm.is_loose) {
+                              setNewProductForm({ ...newProductForm, loose_stock: val });
+                            } else {
+                              setNewProductForm({ ...newProductForm, packed_stock: val });
+                            }
+                          }}
+                          className="w-full mt-1 p-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-orange-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="text-xs font-bold text-slate-700">Cost Price (Rs)</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          placeholder="e.g. 15"
+                          value={newProductForm.cost_price}
+                          onChange={(e) => setNewProductForm({ ...newProductForm, cost_price: e.target.value })}
+                          className="w-full mt-1 p-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-orange-500 focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="text-xs font-bold text-slate-700">Selling Price (Rs)</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          placeholder="e.g. 18"
+                          value={newProductForm.selling_price}
+                          onChange={(e) => setNewProductForm({ ...newProductForm, selling_price: e.target.value })}
+                          className="w-full mt-1 p-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-orange-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="pt-2 flex gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setShowAddProductModal(false)}
+                        className="flex-1 tap-btn bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm py-2.5 rounded-xl"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={loading}
+                        className="flex-1 tap-btn bg-orange-600 hover:bg-orange-700 text-white font-bold text-sm py-2.5 rounded-xl shadow-lg shadow-orange-600/30"
+                      >
+                        {loading ? 'Adding...' : 'Save Product'}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
+
+            {/* Modal 2: Adjust Stock Quantity & Details */}
+            {editingProduct && (
+              <div className="fixed inset-0 z-50 bg-slate-950/80 flex items-center justify-center p-4">
+                <div className="bg-white rounded-3xl max-w-md w-full p-6 space-y-4 shadow-2xl">
+                  <div className="flex items-center justify-between border-b pb-3">
+                    <div>
+                      <h3 className="text-base font-extrabold text-slate-900">{editingProduct.name}</h3>
+                      <span className="text-xs text-slate-500">Adjust Stock & Prices</span>
+                    </div>
+                    <button onClick={() => setEditingProduct(null)} className="text-slate-400 hover:text-slate-700">
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
+
+                  <form onSubmit={handleUpdateProductStock} className="space-y-3">
+                    <div>
+                      <label className="text-xs font-bold text-slate-700 block">
+                        New Stock Quantity ({editingProduct.display_unit}) *
+                      </label>
+                      <input
+                        required
+                        type="number"
+                        step="0.01"
+                        value={editStockValue}
+                        onChange={(e) => setEditStockValue(e.target.value)}
+                        className="w-full mt-1 p-2.5 rounded-xl border border-slate-300 text-lg font-bold text-slate-900 focus:ring-2 focus:ring-orange-500 focus:outline-none"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="text-xs font-bold text-slate-700">Selling Price (Rs)</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          value={editSellPrice}
+                          onChange={(e) => setEditSellPrice(e.target.value)}
+                          className="w-full mt-1 p-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-orange-500 focus:outline-none"
+                        />
+                      </div>
+
+                      <div>
+                        <label className="text-xs font-bold text-slate-700">Cost Price (Rs)</label>
+                        <input
+                          type="number"
+                          step="0.01"
+                          value={editCostPrice}
+                          onChange={(e) => setEditCostPrice(e.target.value)}
+                          className="w-full mt-1 p-2.5 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-orange-500 focus:outline-none"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="pt-2 flex gap-2">
+                      {user?.role === 'owner' && (
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteProduct(editingProduct.id, editingProduct.name)}
+                          className="tap-btn bg-red-50 hover:bg-red-100 text-red-600 px-3 py-2.5 rounded-xl text-xs font-bold border border-red-200"
+                        >
+                          <Trash2 className="w-4 h-4" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setEditingProduct(null)}
+                        className="flex-1 tap-btn bg-slate-100 hover:bg-slate-200 text-slate-700 text-sm py-2.5 rounded-xl"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={loading}
+                        className="flex-1 tap-btn bg-orange-600 hover:bg-orange-700 text-white font-bold text-sm py-2.5 rounded-xl shadow-lg shadow-orange-600/30"
+                      >
+                        {loading ? 'Updating...' : 'Update Stock'}
+                      </button>
+                    </div>
+                  </form>
+                </div>
+              </div>
+            )}
           </div>
         )}
 

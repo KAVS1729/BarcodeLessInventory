@@ -90,9 +90,12 @@ def match_product_for_line(
         prod = alias_match.product
         curr_stock = get_current_stock_display(prod)
         delta_p, delta_l = convert_to_base_unit(prod, line.quantity or Decimal("1"), line.unit or "pcs")
-        projected = curr_stock + (delta_l / Decimal("1000") if prod.is_loose and prod.base_unit in ["g", "ml"] else delta_p)
-        if line.intent == "LOOSE_STOCK_SOLD":
+        if line.intent == "STOCK_UPDATE":
+            projected = line.quantity or Decimal("0")
+        elif line.intent == "LOOSE_STOCK_SOLD":
             projected = curr_stock - (delta_l / Decimal("1000") if prod.is_loose and prod.base_unit in ["g", "ml"] else delta_p)
+        else:
+            projected = curr_stock + (delta_l / Decimal("1000") if prod.is_loose and prod.base_unit in ["g", "ml"] else delta_p)
 
         unit_cost = line.unit_cost_inr
         line_tot = line.line_total_inr
@@ -190,7 +193,12 @@ def match_product_for_line(
     if prod:
         delta_p, delta_l = convert_to_base_unit(prod, line.quantity or Decimal("1"), line.unit or prod.display_unit)
         delta_disp = delta_l / Decimal("1000") if prod.is_loose and prod.base_unit in ["g", "ml"] else delta_p
-        projected = curr_stock - delta_disp if line.intent == "LOOSE_STOCK_SOLD" else curr_stock + delta_disp
+        if line.intent == "STOCK_UPDATE":
+            projected = line.quantity or Decimal("0")
+        elif line.intent == "LOOSE_STOCK_SOLD":
+            projected = curr_stock - delta_disp
+        else:
+            projected = curr_stock + delta_disp
 
     unit_cost = line.unit_cost_inr
     line_tot = line.line_total_inr

@@ -65,7 +65,7 @@ def perform_ocr_extract(image_path: Path, image_bytes: bytes) -> str:
     except Exception:
         pass
 
-    # 2. Dynamic Vision LLM (Groq Llama 3.2 Vision) if API key is provided
+    # 2. Dynamic Vision LLM (Groq Qwen 2.5 / 3.8B Multimodal Vision)
     groq_key = settings.GROQ_API_KEY or os.getenv("GROQ_API_KEY")
     if groq_key:
         try:
@@ -76,14 +76,14 @@ def perform_ocr_extract(image_path: Path, image_bytes: bytes) -> str:
             mime_type = f"image/{ext}"
 
             payload = {
-                "model": "llama-3.2-11b-vision-preview",
+                "model": "qwen/qwen3.8-27b",
                 "messages": [
                     {
                         "role": "user",
                         "content": [
                             {
                                 "type": "text",
-                                "text": "Extract all printed Kirana invoice text verbatim line by line: Supplier name, items, quantities, rates, and total. Return plain text only."
+                                "text": "Extract all printed Kirana invoice items, quantities, rates, and supplier name from this image. Output in a simple clear format: Supplier name, then each item with quantity, unit and price."
                             },
                             {
                                 "type": "image_url",
@@ -97,7 +97,7 @@ def perform_ocr_extract(image_path: Path, image_bytes: bytes) -> str:
                 "temperature": 0.1,
                 "max_tokens": 500,
             }
-            with httpx.Client(timeout=15.0) as client:
+            with httpx.Client(timeout=25.0) as client:
                 res = client.post(
                     "https://api.groq.com/openai/v1/chat/completions",
                     headers={"Authorization": f"Bearer {groq_key}", "Content-Type": "application/json"},
@@ -108,8 +108,8 @@ def perform_ocr_extract(image_path: Path, image_bytes: bytes) -> str:
                     extracted = data["choices"][0]["message"]["content"].strip()
                     if extracted:
                         return extracted
-        except Exception:
-            pass
+        except Exception as e:
+            print("OCR Vision Exception:", e)
 
     return ""
 

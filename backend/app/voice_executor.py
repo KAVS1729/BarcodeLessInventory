@@ -1,3 +1,4 @@
+import re
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import List, Optional
@@ -64,25 +65,55 @@ def execute_voice_confirmation(
 
     for line in payload.lines:
         prod = None
-        # Handle Red line: New item: <spoken name> with "Name it later"
+        # Handle new item creation seamlessly
         if line.create_temp_item or not line.matched_product_id:
+            clean_name = (line.item_name or line.raw_text or "Product").strip()
+            if clean_name.lower().startswith("new item:"):
+                clean_name = clean_name[9:].strip()
+            clean_name = re.sub(r"^[^\w]+", "", clean_name).strip() or "New Product"
+
+            is_loose_item = (line.unit in ["kg", "g", "kilo", "l", "ml", "litre"] or line.intent in ["LOOSE_STOCK_ADD", "LOOSE_STOCK_SOLD"])
+            base_u = "g" if line.unit in ["kg", "g", "kilo"] else ("ml" if line.unit in ["l", "ml", "litre"] else "pcs")
+
             prod = Product(
-                name=f"New item: {line.item_name}",
-                brand="Unassigned",
+                name=clean_name,
+                brand="Store Brand",
                 category="Groceries",
-                is_loose=(line.intent in ["LOOSE_STOCK_ADD", "LOOSE_STOCK_SOLD"]),
-                base_unit="g" if line.unit in ["kg", "g"] else "pcs",
-                display_unit=line.unit or "pcs",
+                is_loose=is_loose_item,
+                base_unit=base_u,
+                display_unit=line.unit or ("kg" if is_loose_item else "pcs"),
                 packed_stock=Decimal("0.000"),
                 loose_stock_base=Decimal("0.000"),
                 reorder_level=Decimal("5.000"),
                 target_stock=Decimal("20.000"),
                 cost_price=line.unit_cost_inr or Decimal("0.00"),
                 selling_price=(line.unit_cost_inr or Decimal("0.00")) * Decimal("1.2"),
-                is_temp_unnamed=True,
+                is_temp_unnamed=False,
             )
             db.add(prod)
             db.flush()
+
+            # Create alias so product is permanently recognized
+            norm_name = normalize_term(clean_name)
+            alias = Alias(
+                raw_text=clean_name,
+                normalized_text=norm_name,
+                language="ta" if any('\u0b80' <= c <= '\u0bff' for c in clean_name) else "en",
+                product_id=prod.id,
+                supplier_id=supplier.id if supplier else None,
+                created_by_voice_input_id=payload.voice_input_id,
+            )
+            db.add(alias)
+
+            if supplier:
+                sp = SupplierProduct(
+                    supplier_id=supplier.id,
+                    product_id=prod.id,
+                    last_cost=line.unit_cost_inr or Decimal("0.00"),
+                    last_bill_date=datetime.now(timezone.utc),
+                    pack_size=prod.pack_size or Decimal("1"),
+                )
+                db.add(sp)
         else:
             prod = db.query(Product).filter(Product.id == line.matched_product_id).first()
 
@@ -90,17 +121,30 @@ def execute_voice_confirmation(
             continue
 
         # Stock Movements & Inventory Update
-        p_delta, l_delta = convert_to_base_unit(prod, line.quantity, line.unit)
-        is_sold = (line.intent == "LOOSE_STOCK_SOLD")
-
-        if is_sold:
-            prod.packed_stock -= p_delta
-            prod.loose_stock_base -= l_delta
-            if prod.packed_stock < 0 or prod.loose_stock_base < 0:
-                prod.is_negative_flagged = True
+        if line.intent == "STOCK_UPDATE":
+            new_val = line.quantity or Decimal("0")
+            if prod.is_loose:
+                new_base = new_val * Decimal("1000") if prod.base_unit in ["g", "ml"] else new_val
+                l_delta = new_base - prod.loose_stock_base
+                prod.loose_stock_base = new_base
+                p_delta = Decimal("0.000")
+            else:
+                p_delta = new_val - prod.packed_stock
+                prod.packed_stock = new_val
+                l_delta = Decimal("0.000")
+            is_sold = False
         else:
-            prod.packed_stock += p_delta
-            prod.loose_stock_base += l_delta
+            p_delta, l_delta = convert_to_base_unit(prod, line.quantity, line.unit)
+            is_sold = (line.intent == "LOOSE_STOCK_SOLD")
+
+            if is_sold:
+                prod.packed_stock -= p_delta
+                prod.loose_stock_base -= l_delta
+                if prod.packed_stock < 0 or prod.loose_stock_base < 0:
+                    prod.is_negative_flagged = True
+            else:
+                prod.packed_stock += p_delta
+                prod.loose_stock_base += l_delta
 
         # Create stock movement record
         movement = StockMovement(
@@ -217,6 +261,12 @@ def execute_voice_confirmation(
         left = first_prod["new_loose_stock_display"] if first_prod else 0
         unit = first_prod["unit"] if first_prod else "kg"
         message = f"Added. Total {left:g} {unit} stock."
+    elif payload.intent == "STOCK_UPDATE":
+        first_prod = updated_products[0] if updated_products else None
+        p_name = first_prod["product_name"] if first_prod else "Item"
+        left = first_prod["new_packed_stock"] if (first_prod and first_prod["new_packed_stock"] > 0) else (first_prod["new_loose_stock_display"] if first_prod else 0)
+        unit = first_prod["unit"] if first_prod else "pcs"
+        message = f"Updated {p_name} stock to {left:g} {unit}."
     else:
         v_name = payload.vendor_name or "Bill"
         message = f"Saved {v_name}. Stock updated."

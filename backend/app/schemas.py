@@ -45,7 +45,7 @@ class VoiceTranslateResponse(BaseModel):
 
 
 class ParsedLineSchema(BaseModel):
-    intent: str = Field(..., pattern="^(BILL_IN|LOOSE_STOCK_ADD|LOOSE_STOCK_SOLD|SUPPLIER_QUERY|ORDER_DRAFT)$")
+    intent: str = Field(..., pattern="^(BILL_IN|LOOSE_STOCK_ADD|LOOSE_STOCK_SOLD|SUPPLIER_QUERY|ORDER_DRAFT|STOCK_UPDATE)$")
     raw_text: str
     item_name: str = ""
     size_or_variant: Optional[str] = None
@@ -57,7 +57,7 @@ class ParsedLineSchema(BaseModel):
 
 
 class ParsedPayloadSchema(BaseModel):
-    intent: str = Field(..., pattern="^(BILL_IN|LOOSE_STOCK_ADD|LOOSE_STOCK_SOLD|SUPPLIER_QUERY|ORDER_DRAFT)$")
+    intent: str = Field(..., pattern="^(BILL_IN|LOOSE_STOCK_ADD|LOOSE_STOCK_SOLD|SUPPLIER_QUERY|ORDER_DRAFT|STOCK_UPDATE)$")
     vendor_name: Optional[str] = None
     bill_total_inr: Optional[Decimal] = None
     lines: List[ParsedLineSchema] = []
@@ -178,3 +178,27 @@ class DraftOrderCreateRequest(BaseModel):
     supplier_id: int
     items: List[dict]
     voice_input_id: Optional[int] = None
+
+
+class ProductCreateRequest(BaseModel):
+    name: str
+    brand: Optional[str] = "Store Brand"
+    category: Optional[str] = "Groceries"
+    size_or_variant: Optional[str] = "Standard"
+    is_loose: bool = False
+    display_unit: str = "pcs"
+    packed_stock: Decimal = Decimal("0")
+    loose_stock: Decimal = Decimal("0")
+    cost_price: Decimal = Decimal("0")
+    selling_price: Decimal = Decimal("0")
+    reorder_level: Decimal = Decimal("5")
+    target_stock: Decimal = Decimal("20")
+    supplier_id: Optional[int] = None
+
+
+class StockAdjustRequest(BaseModel):
+    new_stock: Decimal
+    cost_price: Optional[Decimal] = None
+    selling_price: Optional[Decimal] = None
+    reorder_level: Optional[Decimal] = None
+    note: Optional[str] = "Manual inventory adjustment"

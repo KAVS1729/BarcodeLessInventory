@@ -161,12 +161,14 @@ def parse_voice(
     # Tier A: loose stock (no money) -> one-line card
     # Tier B: bills (all green) -> one Save button summary card
     # Tier C: yellow/unclear -> ask only about unclear lines once
-    if parsed.intent in ["LOOSE_STOCK_ADD", "LOOSE_STOCK_SOLD"]:
+    if parsed.intent in ["LOOSE_STOCK_ADD", "LOOSE_STOCK_SOLD", "STOCK_UPDATE"]:
         tier = "A"
         item_label = matched_lines[0].item_name if matched_lines else "Item"
         qty_label = f"{matched_lines[0].quantity} {matched_lines[0].unit}" if matched_lines else ""
         if parsed.intent == "LOOSE_STOCK_SOLD":
             summary_prompt = f"Sold {qty_label} {item_label}"
+        elif parsed.intent == "STOCK_UPDATE":
+            summary_prompt = f"Update {item_label} stock to {qty_label}"
         else:
             summary_prompt = f"Add {qty_label} {item_label}"
     elif parsed.intent == "BILL_IN":

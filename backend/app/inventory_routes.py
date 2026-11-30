@@ -8,6 +8,7 @@ from app.models import (
     Alias,
     DraftOrder,
     Invoice,
+    InvoiceLine,
     PriceAlert,
     Product,
     StockMovement,
@@ -20,10 +21,12 @@ from app.schemas import (
     AliasCreateRequest,
     DraftOrderCreateRequest,
     PriceAlertActionRequest,
+    ProductCreateRequest,
     RenameTempProductRequest,
+    StockAdjustRequest,
 )
 from app.security import get_current_user, require_owner
-from app.voice_matcher import get_current_stock_display
+from app.voice_matcher import get_current_stock_display, normalize_term
 
 inventory_router = APIRouter(prefix="/inventory", tags=["Inventory & Features"])
 
@@ -78,6 +81,182 @@ def get_stock(
             "is_negative_flagged": p.is_negative_flagged,
         })
     return results
+
+
+# 1B. Create New Product
+@inventory_router.post("/products")
+def create_product(
+    payload: ProductCreateRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    u = payload.display_unit.lower().strip()
+    if payload.is_loose:
+        base_unit = "g" if u in ["kg", "g", "kilo"] else ("ml" if u in ["l", "ml", "litre"] else "pcs")
+        loose_base = payload.loose_stock * Decimal("1000") if base_unit in ["g", "ml"] else payload.loose_stock
+        packed_val = Decimal("0.000")
+    else:
+        base_unit = "pcs"
+        packed_val = payload.packed_stock
+        loose_base = Decimal("0.000")
+
+    prod = Product(
+        name=payload.name.strip(),
+        brand=payload.brand or "Store Brand",
+        category=payload.category or "Groceries",
+        size_or_variant=payload.size_or_variant or "Standard",
+        is_loose=payload.is_loose,
+        base_unit=base_unit,
+        display_unit=payload.display_unit,
+        packed_stock=packed_val,
+        loose_stock_base=loose_base,
+        reorder_level=payload.reorder_level,
+        target_stock=payload.target_stock,
+        cost_price=payload.cost_price,
+        selling_price=payload.selling_price if payload.selling_price > 0 else (payload.cost_price * Decimal("1.2")),
+        is_temp_unnamed=False,
+    )
+    db.add(prod)
+    db.flush()
+
+    # Create Alias so voice recognizes the new product immediately
+    norm_name = normalize_term(payload.name)
+    existing_alias = db.query(Alias).filter(Alias.normalized_text == norm_name, Alias.product_id == prod.id).first()
+    if not existing_alias:
+        alias = Alias(
+            raw_text=payload.name,
+            normalized_text=norm_name,
+            language="ta" if any('\u0b80' <= c <= '\u0bff' for c in payload.name) else "en",
+            product_id=prod.id,
+            supplier_id=payload.supplier_id,
+        )
+        db.add(alias)
+
+    if payload.supplier_id:
+        sp = SupplierProduct(
+            supplier_id=payload.supplier_id,
+            product_id=prod.id,
+            supplier_sku=f"SKU-{prod.id}",
+            last_cost=payload.cost_price,
+            pack_size=Decimal("1"),
+            lead_time_days=2,
+        )
+        db.add(sp)
+
+    if packed_val > 0 or loose_base > 0:
+        movement = StockMovement(
+            product_id=prod.id,
+            movement_type="INITIAL_STOCK",
+            qty_delta_packed=packed_val,
+            qty_delta_loose_base=loose_base,
+            unit_cost_inr=payload.cost_price,
+            note="Initial stock creation",
+        )
+        db.add(movement)
+
+    db.commit()
+    db.refresh(prod)
+
+    disp_stock = get_current_stock_display(prod)
+    return {
+        "id": prod.id,
+        "name": prod.name,
+        "brand": prod.brand,
+        "size_or_variant": prod.size_or_variant,
+        "category": prod.category,
+        "is_loose": prod.is_loose,
+        "base_unit": prod.base_unit,
+        "display_unit": prod.display_unit,
+        "packed_stock": float(prod.packed_stock),
+        "loose_stock_base": float(prod.loose_stock_base),
+        "current_stock_display": float(disp_stock),
+        "reorder_level": float(prod.reorder_level),
+        "target_stock": float(prod.target_stock),
+        "cost_price": float(prod.cost_price),
+        "selling_price": float(prod.selling_price),
+        "is_low": disp_stock <= prod.reorder_level,
+        "is_temp_unnamed": prod.is_temp_unnamed,
+    }
+
+
+# 1C. Adjust Product Stock Directly
+@inventory_router.patch("/products/{product_id}/stock")
+def adjust_product_stock(
+    product_id: int,
+    payload: StockAdjustRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    prod = db.query(Product).filter(Product.id == product_id).first()
+    if not prod:
+        raise HTTPException(status_code=404, detail="Product not found")
+
+    old_disp = get_current_stock_display(prod)
+    new_val = payload.new_stock
+
+    if prod.is_loose:
+        new_base = new_val * Decimal("1000") if prod.base_unit in ["g", "ml"] else new_val
+        l_delta = new_base - prod.loose_stock_base
+        prod.loose_stock_base = new_base
+        p_delta = Decimal("0.000")
+    else:
+        p_delta = new_val - prod.packed_stock
+        prod.packed_stock = new_val
+        l_delta = Decimal("0.000")
+
+    if payload.cost_price is not None:
+        prod.cost_price = payload.cost_price
+    if payload.selling_price is not None:
+        prod.selling_price = payload.selling_price
+    if payload.reorder_level is not None:
+        prod.reorder_level = payload.reorder_level
+
+    movement = StockMovement(
+        product_id=prod.id,
+        movement_type="STOCK_ADJUSTMENT",
+        qty_delta_packed=p_delta,
+        qty_delta_loose_base=l_delta,
+        unit_cost_inr=prod.cost_price,
+        note=payload.note or f"Stock adjusted from {old_disp} to {new_val}",
+    )
+    db.add(movement)
+    db.commit()
+    db.refresh(prod)
+
+    disp_stock = get_current_stock_display(prod)
+    return {
+        "id": prod.id,
+        "name": prod.name,
+        "current_stock_display": float(disp_stock),
+        "packed_stock": float(prod.packed_stock),
+        "loose_stock_base": float(prod.loose_stock_base),
+        "cost_price": float(prod.cost_price),
+        "selling_price": float(prod.selling_price),
+        "reorder_level": float(prod.reorder_level),
+        "is_low": disp_stock <= prod.reorder_level,
+        "message": f"Stock for {prod.name} successfully updated to {disp_stock} {prod.display_unit}."
+    }
+
+
+# 1D. Delete Product
+@inventory_router.delete("/products/{product_id}")
+def delete_product(
+    product_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_owner),
+):
+    prod = db.query(Product).filter(Product.id == product_id).first()
+    if not prod:
+        raise HTTPException(status_code=404, detail="Product not found")
+
+    db.query(Alias).filter(Alias.product_id == product_id).delete()
+    db.query(SupplierProduct).filter(SupplierProduct.product_id == product_id).delete()
+    db.query(InvoiceLine).filter(InvoiceLine.product_id == product_id).delete()
+    db.query(StockMovement).filter(StockMovement.product_id == product_id).delete()
+    db.query(PriceAlert).filter(PriceAlert.product_id == product_id).delete()
+    db.delete(prod)
+    db.commit()
+    return {"success": True, "message": f"Product {prod.name} removed successfully"}
 
 
 # 2. Profit Protector Alerts & Action
